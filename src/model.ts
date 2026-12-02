@@ -96,6 +96,18 @@ export const TaskPatch = z.strictObject({
 });
 export type TaskPatch = z.infer<typeof TaskPatch>;
 
+/** The new order of one list of tasks; tasks from other lists move into it. */
+export const TaskOrderInput = z.strictObject({
+  ids: z.array(id).min(1).max(1000),
+  projectId: id.nullable(),
+  parentId: id.nullable().optional(),
+});
+export type TaskOrderInput = z.infer<typeof TaskOrderInput>;
+
+export const ProjectOrderInput = z.strictObject({
+  ids: z.array(id).min(1).max(1000),
+});
+
 export const QuickAddInput = z.strictObject({
   text: z.string().trim().min(1, 'Text is required').max(1000),
 });

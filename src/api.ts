@@ -11,9 +11,11 @@ import {
   NewProjectInput,
   NewTaskInput,
   PROJECT_STATUSES,
+  ProjectOrderInput,
   ProjectPatch,
   QuickAddInput,
   TASK_STATUSES,
+  TaskOrderInput,
   TaskPatch,
   type Actor,
 } from './model.ts';
@@ -461,6 +463,11 @@ export function createApp(options: AppOptions): Hono<Env> {
     const id = IdParam.parse(c.req.param('id'));
     const patch = await body(c, ProjectPatch);
     return c.json(change(c, () => service.updateProject(id, patch, actor(c))));
+  });
+
+  app.post('/api/projects/order', async (c) => {
+    const input = await body(c, ProjectOrderInput);
+    return c.json(change(c, () => service.reorderProjects(input.ids, actor(c))));
   });
 
   // ---- Tasks ----
@@ -1039,6 +1046,12 @@ export function createApp(options: AppOptions): Hono<Env> {
       }),
     );
     return c.json({ ok: true });
+  });
+
+  app.post('/api/tasks/order', async (c) => {
+    const input = await body(c, TaskOrderInput);
+    const place = { projectId: input.projectId, parentId: input.parentId ?? null };
+    return c.json(change(c, () => service.reorderTasks(input.ids, place, actor(c))));
   });
 
   app.get('/api/tasks/:id', (c) => {

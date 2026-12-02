@@ -114,6 +114,7 @@ const ICON_PATHS = {
   lock: html`<rect x="3.5" y="8" width="11" height="7.5" rx="2" /><path d="M6 8V5.8a3 3 0 0 1 6 0V8" />`,
   globe: html`<circle cx="9" cy="9" r="6.5" /><path d="M2.5 9h13M9 2.5c2 2.2 2 10.8 0 13M9 2.5c-2 2.2-2 10.8 0 13" />`,
   key: html`<circle cx="6" cy="9" r="3" /><path d="M9 9h6.5M13 9v2.5M15.5 9v2" />`,
+  grip: html`<circle cx="6.5" cy="4.5" r="1.1" /><circle cx="11.5" cy="4.5" r="1.1" /><circle cx="6.5" cy="9" r="1.1" /><circle cx="11.5" cy="9" r="1.1" /><circle cx="6.5" cy="13.5" r="1.1" /><circle cx="11.5" cy="13.5" r="1.1" />`,
   database: html`<ellipse cx="9" cy="4.5" rx="5.5" ry="2" /><path d="M3.5 4.5v9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-9M3.5 9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" />`,
 };
 
@@ -270,6 +271,50 @@ function Main({ onLogout }) {
     [load],
   );
 
+  /** Shows a new order straight away, then saves it. */
+  const reorderProjects = (ids) => {
+    setBoard((b) => {
+      const rank = new Map(ids.map((id, i) => [id, i]));
+      const rest = b.projects.filter((p) => !rank.has(p.id));
+      const moved = b.projects.filter((p) => rank.has(p.id)).sort((x, y) => rank.get(x.id) - rank.get(y.id));
+      return { ...b, projects: [...moved, ...rest] };
+    });
+    return act('POST', '/api/projects/order', { ids }).then((ok) => ok ?? load());
+  };
+  /** list is 'inbox', a project id, or (for sub-tasks) the parent task's id. */
+  const reorderTasks = (list, ids, parentId) => {
+    const find = (id) =>
+      [...board.inbox, ...board.projects.flatMap((p) => p.tasks)].find((t) => t.id === id);
+    if (parentId !== null) {
+      const parent = find(parentId);
+      setBoard((b) => {
+        const byId = new Map(parent.subtasks.map((s) => [s.id, s]));
+        const fix = (tasks) =>
+          tasks.map((t) => (t.id === parentId ? { ...t, subtasks: ids.map((id) => byId.get(id)) } : t));
+        return { inbox: fix(b.inbox), projects: b.projects.map((p) => ({ ...p, tasks: fix(p.tasks) })) };
+      });
+      return act('POST', '/api/tasks/order', { ids, projectId: parent.projectId, parentId }).then((ok) => ok ?? load());
+    }
+    const projectId = list === 'inbox' ? null : Number(list);
+    // Dropped on a folded list: it goes at the end.
+    const current = projectId === null ? board.inbox : board.projects.find((p) => p.id === projectId).tasks;
+    ids = [...current.map((t) => t.id).filter((id) => !ids.includes(id)), ...ids];
+    const tasks = ids.map(find);
+    const arriving = tasks.filter((t) => t.projectId !== projectId);
+    setBoard((b) => {
+      const keep = (ts) => ts.filter((t) => !ids.includes(t.id));
+      const placed = tasks.map((t) => ({ ...t, projectId }));
+      return {
+        inbox: projectId === null ? placed : keep(b.inbox),
+        projects: b.projects.map((p) => ({ ...p, tasks: p.id === projectId ? placed : keep(p.tasks) })),
+      };
+    });
+    const where = projectId === null ? 'the Inbox' : allProjects.find((p) => p.id === projectId)?.name;
+    return act('POST', '/api/tasks/order', { ids, projectId }, arriving.length ? `Moved to ${where}` : null).then(
+      (ok) => ok ?? load(),
+    );
+  };
+
   const undo = async (batchId) => {
     setToast(null);
     await act('POST', `/api/batches/${batchId}/undo`, undefined, 'Undone');
@@ -329,6 +374,8 @@ function Main({ onLogout }) {
     openNewTask,
     openSort,
     openPrioritise,
+    reorderTasks,
+    reorderProjects,
     ai,
   };
 
@@ -412,7 +459,7 @@ function Main({ onLogout }) {
                         inbox
                         empty="Inbox clear."
                       />
-                      <div class="projects">
+                      <div class="projects" data-drop="project" data-list="projects">
                         ${active.map((p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} />`)}
                       </div>
                       <${NewProject} act=${act} ai=${ai} onPlan=${(id) => ctx.setOpenProjectId(id, true)} />
@@ -783,6 +830,175 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
   `;
 }
 
+// ---- Drag to reorder ---------------------------------------------------------
+
+/*
+ * Drag by a grip, with a mouse, pen or finger. A list is an element with
+ * data-drop="<kind>" and data-list="<key>"; its items have data-drag="<kind>"
+ * and data-id. An item can be dropped in any list of its own kind, and onDrop
+ * gets that list's key and its ids in their new order.
+ */
+
+const listOf = (el, kind) => el.closest(`[data-drop="${kind}"]`);
+const itemsIn = (list, kind) =>
+  [...list.querySelectorAll(`[data-drag="${kind}"]`)].filter((el) => listOf(el, kind) === list);
+const idsOf = (els) => els.map((el) => Number(el.dataset.id));
+
+function startDrag(e, onDrop) {
+  if (e.button !== 0) return;
+  const grip = e.currentTarget;
+  const item = grip.closest('[data-drag]');
+  const kind = item.dataset.drag;
+  const home = listOf(item, kind);
+  const before = idsOf(itemsIn(home, kind));
+  e.preventDefault();
+  grip.focus({ preventScroll: true });
+
+  const start = { x: e.clientX, y: e.clientY };
+  const rect = item.getBoundingClientRect();
+  const ghost = item.cloneNode(true);
+  ghost.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+  ghost.removeAttribute('id');
+  ghost.classList.add('drag-ghost');
+  ghost.setAttribute('aria-hidden', 'true');
+  Object.assign(ghost.style, { width: `${rect.width}px`, left: `${rect.left}px`, top: `${rect.top}px` });
+  const marker = document.createElement('div');
+  marker.className = 'drop-marker';
+  document.body.append(ghost, marker);
+  document.body.classList.add('is-dragging');
+  item.classList.add('dragging');
+
+  let pointer = start;
+  let target = home;
+  let index = before.indexOf(Number(item.dataset.id));
+  let moved = false;
+
+  /** Works out where the item would land, and shows it. */
+  const place = () => {
+    const { x, y } = pointer;
+    const hit = [...document.querySelectorAll(`[data-drop="${kind}"]`)].find((l) => {
+      const r = l.getBoundingClientRect();
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    });
+    if (hit) target = hit;
+    const items = itemsIn(target, kind).filter((el) => el !== item);
+    const style = getComputedStyle(target);
+    const across = style.display === 'grid' && style.gridTemplateColumns.split(' ').length > 1;
+    const box = target.getBoundingClientRect();
+    if (items.length === 0) {
+      index = 0;
+      Object.assign(marker.style, { left: `${box.left}px`, top: `${box.bottom - 3}px`, width: `${box.width}px`, height: '' });
+      marker.classList.remove('across');
+    } else if (across) {
+      // Cards in a grid: before or after the nearest card, by side.
+      const dist = (r) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      const rects = items.map((el) => el.getBoundingClientRect());
+      const near = rects.reduce((best, r, i) => (dist(r) < dist(rects[best]) ? i : best), 0);
+      const r = rects[near];
+      const after = x > r.left + r.width / 2;
+      index = near + (after ? 1 : 0);
+      const gap = parseFloat(style.columnGap) || 0;
+      const left = (after ? r.right + gap / 2 : r.left - gap / 2) - 1.5;
+      Object.assign(marker.style, { left: `${left}px`, top: `${r.top}px`, width: '', height: `${r.height}px` });
+      marker.classList.add('across');
+    } else {
+      index = items.findIndex((el) => {
+        const r = el.getBoundingClientRect();
+        return y < r.top + r.height / 2;
+      });
+      if (index === -1) index = items.length;
+      const r = (items[index] ?? items[index - 1]).getBoundingClientRect();
+      const line = index < items.length ? r.top : r.bottom;
+      Object.assign(marker.style, { left: `${r.left}px`, top: `${line - 1.5}px`, width: `${r.width}px`, height: '' });
+      marker.classList.remove('across');
+    }
+  };
+
+  // Near the top or bottom of the window, scroll it.
+  let frame = 0;
+  const scroll = () => {
+    const edge = 70;
+    const { y } = pointer;
+    const speed = y < edge ? -(edge - y) / 4 : y > innerHeight - edge ? (y - innerHeight + edge) / 4 : 0;
+    if (speed) {
+      window.scrollBy(0, speed);
+      place();
+    }
+    frame = requestAnimationFrame(scroll);
+  };
+  frame = requestAnimationFrame(scroll);
+
+  const onMove = (ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    pointer = { x: ev.clientX, y: ev.clientY };
+    if (!moved && Math.hypot(pointer.x - start.x, pointer.y - start.y) < 4) return;
+    moved = true;
+    ghost.classList.add('lifted');
+    ghost.style.transform = `translate(${pointer.x - start.x}px, ${pointer.y - start.y}px)`;
+    place();
+  };
+  const finish = (drop) => {
+    cancelAnimationFrame(frame);
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    window.removeEventListener('keydown', onKey, true);
+    ghost.remove();
+    marker.remove();
+    document.body.classList.remove('is-dragging');
+    item.classList.remove('dragging');
+    if (!drop || !moved) return;
+    const ids = idsOf(itemsIn(target, kind).filter((el) => el !== item));
+    ids.splice(index, 0, Number(item.dataset.id));
+    if (target === home && ids.join() === before.join()) return;
+    onDrop(target.dataset.list, ids);
+  };
+  const onUp = (ev) => ev.pointerId === e.pointerId && finish(true);
+  const onCancel = (ev) => ev.pointerId === e.pointerId && finish(false);
+  const onKey = (ev) => {
+    if (ev.key !== 'Escape') return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    finish(false);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+  window.addEventListener('keydown', onKey, true);
+}
+
+/** From the keyboard: arrow up or down moves the item one place in its list. */
+function keyMove(e, onDrop) {
+  const step = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const item = e.currentTarget.closest('[data-drag]');
+  const kind = item.dataset.drag;
+  const list = listOf(item, kind);
+  const ids = idsOf(itemsIn(list, kind));
+  const from = ids.indexOf(Number(item.dataset.id));
+  const to = from + step;
+  if (to < 0 || to >= ids.length) return;
+  [ids[from], ids[to]] = [ids[to], ids[from]];
+  // Keep the keyboard on the grip once the list has moved and been saved.
+  const id = item.dataset.id;
+  const refocus = () => document.querySelector(`[data-drag="${kind}"][data-id="${id}"] .grip`)?.focus({ preventScroll: true });
+  Promise.resolve(onDrop(list.dataset.list, ids)).then(() => requestAnimationFrame(refocus));
+}
+
+function Grip({ label, onDrop }) {
+  return html`<button
+    type="button"
+    class="grip"
+    aria-label=${label}
+    title="Drag to move (or use the arrow keys)"
+    onPointerDown=${(e) => startDrag(e, onDrop)}
+    onKeyDown=${(e) => keyMove(e, onDrop)}
+  >
+    <${Icon} name="grip" size=${16} />
+  </button>`;
+}
+
 // ---- Board -------------------------------------------------------------------
 
 function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapsed }) {
@@ -791,10 +1007,22 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
   const toggle = () => ctx.setCollapsed({ ...ctx.collapsed, [key]: !isCollapsed });
   const count = openCount(tasks);
   const name = title ?? project.name;
+  // Tasks can be dragged in and out of the Inbox and active projects; active projects can be reordered.
+  const sortable = inbox || project.status === 'active';
 
   return html`
-    <section id=${`section-${key}`} class=${`section ${inbox ? 'inbox' : 'project'} ${project?.status ?? ''}`}>
+    <section
+      id=${`section-${key}`}
+      class=${`section ${inbox ? 'inbox' : 'project'} ${project?.status ?? ''}`}
+      data-drag=${!inbox && sortable ? 'project' : undefined}
+      data-id=${project?.id}
+      data-drop=${sortable ? 'task' : undefined}
+      data-list=${key}
+    >
       <div class="section-head">
+        ${!inbox &&
+        sortable &&
+        html`<${Grip} label=${`Move project ${name}`} onDrop=${(_, ids) => ctx.reorderProjects(ids)} />`}
         <button class="collapse" aria-expanded=${!isCollapsed} onClick=${toggle}>
           <span class="caret"><${Icon} name="chevron" size=${14} /></span>
           <h2>${name}</h2>
@@ -817,7 +1045,7 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
       ${!isCollapsed &&
       html`<ul class="tasks">
         ${tasks.length === 0 && html`<li class="empty">${empty ?? 'Nothing here.'}</li>`}
-        ${tasks.map((t) => html`<${TaskRow} key=${t.id} task=${t} ctx=${ctx} inbox=${inbox} />`)}
+        ${tasks.map((t) => html`<${TaskRow} key=${t.id} task=${t} ctx=${ctx} inbox=${inbox} sortable=${sortable} />`)}
       </ul>`}
     </section>
   `;
@@ -836,7 +1064,7 @@ function Check({ task, act }) {
   ></button>`;
 }
 
-function TaskRow({ task, ctx, inbox, sub }) {
+function TaskRow({ task, ctx, inbox, sub, sortable }) {
   const due = task.dueDate ? dueLabel(task.dueDate) : null;
   const subtasks = task.subtasks ?? [];
   const fileTo = (e) => {
@@ -847,8 +1075,14 @@ function TaskRow({ task, ctx, inbox, sub }) {
   const hasMeta = task.status === 'deferred' || due || task.notes;
   const selected = ctx.openTaskId === task.id;
   return html`
-    <li class=${`task ${task.status} ${sub ? 'sub' : ''} ${selected ? 'selected' : ''}`}>
+    <li
+      class=${`task ${task.status} ${sub ? 'sub' : ''} ${selected ? 'selected' : ''}`}
+      data-drag=${sortable ? (sub ? `sub-${task.parentId}` : 'task') : undefined}
+      data-id=${task.id}
+    >
       <div class="task-row">
+        ${sortable &&
+        html`<${Grip} label=${`Move ${task.title}`} onDrop=${(list, ids) => ctx.reorderTasks(list, ids, task.parentId)} />`}
         <${Check} task=${task} act=${ctx.act} />
         <button class="title" aria-current=${selected ? 'true' : undefined} onClick=${() => ctx.setOpenTaskId(task.id)}>
           <span class="title-text">${task.title}</span>
@@ -868,8 +1102,8 @@ function TaskRow({ task, ctx, inbox, sub }) {
         </select>`}
       </div>
       ${subtasks.length > 0 &&
-      html`<ul class="subtasks">
-        ${subtasks.map((s) => html`<${TaskRow} key=${s.id} task=${s} ctx=${ctx} sub />`)}
+      html`<ul class="subtasks" data-drop=${sortable ? `sub-${task.id}` : undefined} data-list=${task.id}>
+        ${subtasks.map((s) => html`<${TaskRow} key=${s.id} task=${s} ctx=${ctx} sub sortable=${sortable} />`)}
       </ul>`}
     </li>
   `;

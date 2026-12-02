@@ -416,6 +416,29 @@ export class TaskService {
     });
   }
 
+  /**
+   * Puts these tasks in this order, as the whole visible list of one place: the
+   * top level of a project (or the Inbox, with projectId null), or the sub-tasks
+   * of parentId. Tasks from elsewhere move here. One batch.
+   */
+  reorderTasks(ids: number[], place: { projectId: number | null; parentId: number | null }, actor: Actor): Task[] {
+    if (new Set(ids).size !== ids.length) throw new LaterbaseError(400, 'A task is listed twice');
+    return this.#inBatch(actor, () => {
+      let projectId = place.projectId;
+      if (place.parentId !== null) projectId = this.#requireTask(place.parentId).projectId;
+      else if (projectId !== null) this.#requireProject(projectId);
+      return ids.map((id, i) =>
+        this.updateTask(id, { projectId, parentId: place.parentId, sortOrder: i + 1 }, actor),
+      );
+    });
+  }
+
+  /** Puts these projects in this order (the rest keep their numbers). One batch. */
+  reorderProjects(ids: number[], actor: Actor): Project[] {
+    if (new Set(ids).size !== ids.length) throw new LaterbaseError(400, 'A project is listed twice');
+    return this.#inBatch(actor, () => ids.map((id, i) => this.updateProject(id, { sortOrder: i + 1 }, actor)));
+  }
+
   /** Run several changes as one batch: all or nothing, and undone together. */
   batch<T>(actor: Actor, fn: () => T): T {
     return this.#inBatch(actor, () => fn());
@@ -521,12 +544,12 @@ export class TaskService {
       const verb = { open: 'Reopened', done: 'Completed', deferred: 'Deferred', dropped: 'Dropped' }[next.status];
       parts.push(`${verb} "${next.title}"`);
     }
-    if (next.projectId !== cur.projectId || next.parentId !== cur.parentId) {
-      parts.push(`Moved "${next.title}" to ${this.#placeName(next)}`);
-    }
-    const fields = { title: 'title', notes: 'notes', dueDate: 'due date', sortOrder: 'order' } as const;
+    const moved = next.projectId !== cur.projectId || next.parentId !== cur.parentId;
+    if (moved) parts.push(`Moved "${next.title}" to ${this.#placeName(next)}`);
+    const fields = { title: 'title', notes: 'notes', dueDate: 'due date' } as const;
     const edited = (Object.keys(fields) as (keyof typeof fields)[]).filter((k) => next[k] !== cur[k]);
     if (edited.length > 0) parts.push(`Edited "${next.title}" (${edited.map((k) => fields[k]).join(', ')})`);
+    if (!moved && next.sortOrder !== cur.sortOrder) parts.push(`Reordered "${next.title}"`);
     return parts.join('; ');
   }
 

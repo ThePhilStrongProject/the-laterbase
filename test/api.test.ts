@@ -985,6 +985,42 @@ describe('REST API', () => {
     );
   });
 
+  it('reorders tasks and projects by dragging, as one undoable change', async () => {
+    const { script } = await setup();
+    const home = (await script('POST', '/api/projects', { name: 'Home' })).body;
+    const work = (await script('POST', '/api/projects', { name: 'Work' })).body;
+    const add = async (title: string, extra = {}) => (await script('POST', '/api/tasks', { title, ...extra })).body;
+    const a = await add('A', { projectId: home.id });
+    const b = await add('B', { projectId: home.id });
+    const c = await add('C');
+    const step1 = await add('Step 1', { parentId: a.id });
+    const step2 = await add('Step 2', { parentId: a.id });
+    const titles = (list: any[]) => list.map((t) => t.title);
+
+    // C comes out of the Inbox into Home, between B and A.
+    const moved = await script('POST', '/api/tasks/order', { ids: [b.id, c.id, a.id], projectId: home.id });
+    assert.equal(moved.status, 200);
+    let board = (await script('GET', '/api/board')).body;
+    assert.deepEqual(titles(board.projects.find((p: any) => p.id === home.id).tasks), ['B', 'C', 'A']);
+    assert.equal(board.inbox.length, 0);
+
+    await script('POST', '/api/tasks/order', { ids: [step2.id, step1.id], projectId: home.id, parentId: a.id });
+    await script('POST', '/api/projects/order', { ids: [work.id, home.id] });
+    board = (await script('GET', '/api/board')).body;
+    assert.deepEqual(titles(board.projects.map((p: any) => ({ title: p.name }))), ['Work', 'Home']);
+    const homeTasks = board.projects.find((p: any) => p.id === home.id).tasks;
+    assert.deepEqual(titles(homeTasks.find((t: any) => t.id === a.id).subtasks), ['Step 2', 'Step 1']);
+
+    const undo = await script('POST', `/api/batches/${moved.res.headers.get(BATCH_HEADER)}/undo`);
+    assert.equal(undo.status, 200);
+    board = (await script('GET', '/api/board')).body;
+    assert.deepEqual(titles(board.inbox), ['C']);
+
+    assert.equal((await script('POST', '/api/tasks/order', { ids: [a.id, a.id], projectId: home.id })).status, 400);
+    assert.equal((await script('POST', '/api/tasks/order', { ids: [a.id], projectId: 999 })).status, 404);
+    assert.equal((await script('POST', '/api/projects/order', { ids: [] })).status, 400);
+  });
+
   it('explains bad requests', async () => {
     const { app, script } = await setup();
     const bad = await script('POST', '/api/tasks', { title: '   ' });

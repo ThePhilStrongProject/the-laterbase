@@ -1100,6 +1100,109 @@ button.new-task {
   margin: 40px 6px 10px;
 }
 
+/* ---- Drag to reorder ---- */
+
+button.grip {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  min-width: 22px;
+  min-height: var(--tap);
+  margin-right: -6px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: grab;
+  touch-action: none;
+}
+
+.i-grip circle {
+  fill: currentColor;
+  stroke: none;
+}
+
+button.grip:active:not(:disabled) {
+  transform: none;
+}
+
+.section-head > button.grip {
+  margin-right: -4px;
+}
+
+.task.sub button.grip {
+  min-height: 40px;
+}
+
+/* With a mouse, grips show when the row or card is pointed at. */
+@media (hover: hover) and (pointer: fine) {
+  button.grip {
+    opacity: 0;
+  }
+
+  .task-row:hover > button.grip,
+  .section-head:hover > button.grip,
+  button.grip:focus-visible {
+    opacity: 0.8;
+  }
+}
+
+button.grip:hover {
+  color: var(--ink);
+}
+
+.is-dragging,
+.is-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dragging {
+  opacity: 0.35;
+}
+
+.drag-ghost {
+  position: fixed;
+  z-index: 50;
+  max-height: 260px;
+  overflow: hidden;
+  margin: 0;
+  list-style: none;
+  border-radius: 16px;
+  background: var(--surface);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.drag-ghost.lifted {
+  opacity: 0.95;
+  box-shadow:
+    0 0 0 1.5px var(--accent),
+    0 14px 34px rgb(0 0 0 / 0.18);
+}
+
+.drag-ghost > .task-row > button.grip,
+.drag-ghost > .section-head > button.grip {
+  opacity: 0.8;
+}
+
+.drop-marker {
+  position: fixed;
+  z-index: 49;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.drop-marker.across {
+  width: 3px;
+}
+
 /* ---- Tasks ---- */
 
 ul.tasks,

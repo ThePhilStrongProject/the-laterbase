@@ -98,6 +98,8 @@ header naming it for undo.
 | GET/PATCH | `/api/tasks/:id` | Read or change title, notes, status, dueDate, projectId, parentId, sortOrder |
 | GET/POST | `/api/projects` | List or create |
 | GET/PATCH | `/api/projects/:id` | Read or change name, status, sortOrder |
+| POST | `/api/tasks/order` | Put a list in order: `{ ids, projectId, parentId? }`; tasks from other lists move in |
+| POST | `/api/projects/order` | Put projects in order: `{ ids }` |
 | GET | `/api/events` | The change log, newest first |
 | POST | `/api/batches/:batchId/undo` | Undo a change (refused if anything in it has changed since) |
 | GET/DELETE | `/api/connections[/:clientId]` | Apps connected through OAuth; DELETE disconnects one |
