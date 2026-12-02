@@ -209,6 +209,8 @@ function Main({ onLogout }) {
   const [collapsed, setCollapsed] = usePersistentState('laterbase.collapsed', {});
   const [openTaskId, setOpenTaskId] = useState(null);
   const [openProjectId, setOpenProjectId] = useState(null);
+  /** Open the project sheet straight into Plan (for a project just made). */
+  const [planFirst, setPlanFirst] = useState(false);
   const [newTask, setNewTask] = useState(null);
   const [sorting, setSorting] = useState(null);
   const [prioritising, setPrioritising] = useState(null);
@@ -317,8 +319,9 @@ function Main({ onLogout }) {
       if (id !== null) closeSheets();
       setOpenTaskId(id);
     },
-    setOpenProjectId: (id) => {
+    setOpenProjectId: (id, plan = false) => {
       if (id !== null) closeSheets();
+      setPlanFirst(plan);
       setOpenProjectId(id);
     },
     collapsed,
@@ -412,7 +415,7 @@ function Main({ onLogout }) {
                       <div class="projects">
                         ${active.map((p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} />`)}
                       </div>
-                      <${NewProject} act=${act} />
+                      <${NewProject} act=${act} ai=${ai} onPlan=${(id) => ctx.setOpenProjectId(id, true)} />
                       ${deferred.length > 0 &&
                       html`<h2 class="group">Deferred projects</h2>
                         ${deferred.map(
@@ -451,6 +454,7 @@ function Main({ onLogout }) {
       project=${allProjects.find((p) => p.id === openProjectId)}
       act=${act}
       ai=${ai}
+      startPlanning=${planFirst}
       onClose=${() => setOpenProjectId(null)}
     />`}
     ${sorting !== null && html`<${SortInbox} key=${sorting} ctx=${ctx} onClose=${() => setSorting(null)} />`}
@@ -871,17 +875,22 @@ function TaskRow({ task, ctx, inbox, sub }) {
   `;
 }
 
-function NewProject({ act }) {
+/** A new project by name; with Claude, "Create and plan" goes straight on to planning its tasks. */
+function NewProject({ act, ai, onPlan }) {
   const [name, setName] = useState('');
   const [open, setOpen] = useState(false);
   if (!open) return html`<button class="add-project" onClick=${() => setOpen(true)}><${Icon} name="plus" size=${14} />New project</button>`;
-  const submit = async (e) => {
-    e.preventDefault();
+  const create = async (plan) => {
     const created = await act('POST', '/api/projects', { name }, (p) => `Created ${p.name}`);
     if (created) {
       setName('');
       setOpen(false);
+      if (plan) onPlan(created.id);
     }
+  };
+  const submit = (e) => {
+    e.preventDefault();
+    create(false);
   };
   return html`<form class="inline-form" onSubmit=${submit}>
     <input
@@ -893,6 +902,10 @@ function NewProject({ act }) {
       autofocus
     />
     <button class="primary" disabled=${!name.trim()}>Create</button>
+    ${ai &&
+    html`<button type="button" class="ai-button" disabled=${!name.trim()} onClick=${() => create(true)}>
+      <${Icon} name="claude" size=${14} />Create and plan
+    </button>`}
     <button type="button" class="link" onClick=${() => setOpen(false)}>Cancel</button>
   </form>`;
 }
@@ -1264,11 +1277,11 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
   </${Sheet}>`;
 }
 
-function ProjectSheet({ project, act, ai, onClose }) {
+function ProjectSheet({ project, act, ai, startPlanning, onClose }) {
   const [name, setName] = useState(project?.name ?? '');
   const [tidy, setTidy] = useState(null);
   const [tidyBusy, setTidyBusy] = useState(false);
-  const [planning, setPlanning] = useState(false);
+  const [planning, setPlanning] = useState(!!startPlanning && ai);
   const [error, setError] = useState('');
   if (!project) return null;
   const patch = async (body, message) => {
@@ -1294,7 +1307,7 @@ function ProjectSheet({ project, act, ai, onClose }) {
         target=${{ kind: 'project', id: project.id, name: project.name }}
         act=${act}
         onDone=${onClose}
-        onCancel=${() => setPlanning(false)}
+        onCancel=${startPlanning ? onClose : () => setPlanning(false)}
       />
     </${Sheet}>`;
   }

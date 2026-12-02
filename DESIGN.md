@@ -35,7 +35,8 @@ directly in a chat, and its changes land in History to undo.)
   plain #tag rules. Without a key, Enter adds straight away as before. The
   separate "Add task" button, and the + on each list, open the full form.
 - **Tidy and Plan with Claude**: in a project's sheet, or a task's (for the
-  task and its steps). Tidy makes what's there clearer; Plan adds what's
+  task and its steps). A new project can go straight into Plan ("Create and
+  plan"), so it starts with its tasks laid out. Tidy makes what's there clearer; Plan adds what's
   missing, after an optional goal and up to three short questions (with likely
   answers to tap; any can be skipped). Both can also rework existing tasks
   where it clearly helps: rename or describe, merge duplicates, split a task
