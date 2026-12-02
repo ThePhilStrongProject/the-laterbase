@@ -12,6 +12,12 @@ import {
   type Scope,
   type TaskTidier,
   type Tidier,
+  type Reviser,
+  type Sorter,
+  type Prioritiser,
+  type PriorityScope,
+  type SortProposal,
+  type InboxScope,
 } from '../src/ai.ts';
 import { BATCH_HEADER, createApp } from '../src/api.ts';
 import { AuthStore, LoginThrottle } from '../src/auth.ts';
@@ -30,7 +36,7 @@ const GOOD_KEY = 'sk-ant-test-key-1234';
 const fakeAi = (
   reader: ListReader,
   quick: QuickAddReader = async () => [],
-  tidiers: { task?: TaskTidier; tidier?: Tidier; planner?: Planner } = {},
+  tidiers: { task?: TaskTidier; tidier?: Tidier; planner?: Planner; reviser?: Reviser; sorter?: Sorter; prioritiser?: Prioritiser } = {},
 ): Ai => ({
   listReader: () => reader,
   quickAddReader: () => quick,
@@ -45,6 +51,9 @@ const fakeAi = (
         removals: [],
       }),
     },
+  reviser: () => tidiers.reviser ?? (async (_scope, { current }) => current),
+  sorter: () => tidiers.sorter ?? (async () => ({ summary: 'Nothing fits.', moves: [], removals: [] })),
+  prioritiser: () => tidiers.prioritiser ?? (async () => ({ summary: 'Nothing stands out.', focus: [] })),
   checkKey: async (key) => {
     if (key !== GOOD_KEY) throw new AiError('Claude didn’t accept that key.');
   },
@@ -710,6 +719,204 @@ describe('settings', () => {
     assert.equal((await browser('POST', '/api/ai/plan', { taskId: ids.board, projectId: meter.id })).status, 400);
     assert.equal((await browser('POST', '/api/ai/plan', {})).status, 400);
     assert.equal((await script('POST', '/api/ai/plan', { projectId: meter.id })).status, 403, 'web app only');
+  });
+
+  it('revises a suggestion as asked, from the suggestion as the person left it', async () => {
+    let ids: Record<string, number> = {};
+    const seen: { scope: Scope; current: Proposal; note: string; answers: PlanAnswer[] }[] = [];
+    const reviser: Reviser = async (scope, { current, note }, { answers }) => {
+      seen.push({ scope, current, note, answers });
+      return {
+        summary: 'Fewer steps.',
+        tasks: [{ id: ids.task!, title: 'Paint the shed', notes: null, subtasks: [{ id: null, title: 'Buy paint' }] }],
+        removals: [{ id: 9999, as: 'dropped', mergedInto: null, reason: 'Not here.' }],
+      };
+    };
+    const { browser, script, service } = await setup({
+      ai: fakeAi(async () => ({ inbox: [], projects: [] }), undefined, { reviser }),
+      aiKey: GOOD_KEY,
+    });
+    await browser('POST', '/api/login', { password: PASSWORD });
+    const garden = service.createProject({ name: 'Garden' }, 'web');
+    ids = { task: service.createTask({ title: 'shed', projectId: garden.id }, 'web').id };
+    const current = {
+      summary: 'Lots of steps.',
+      tasks: [
+        { id: ids.task, title: 'Paint the shed', notes: null, subtasks: [{ id: null, title: 'Buy paint' }, { id: null, title: 'Sand it' }] },
+        { id: 4242, title: 'Stray', notes: null, subtasks: [] },
+      ],
+      removals: [],
+    };
+    const answers = [{ question: 'Colour?', answer: 'Green' }];
+    const revised = await browser('POST', '/api/ai/revise', { projectId: garden.id, current, note: 'Fewer steps', answers });
+    assert.equal(revised.status, 200);
+    assert.equal(seen[0]!.note, 'Fewer steps');
+    assert.deepEqual(seen[0]!.answers, answers);
+    assert.deepEqual(seen[0]!.current.tasks.map((t) => t.id), [ids.task], 'ids not in scope are left out before asking');
+    assert.deepEqual(revised.body.tasks.map((t: any) => [t.title, t.subtasks.length, t.before?.title]), [['Paint the shed', 1, 'shed']]);
+    assert.deepEqual(revised.body.removals, [], 'unknown ids in the revision are dropped');
+    assert.equal(service.getTask(ids.task!)!.title, 'shed', 'a revision changes nothing');
+    assert.equal((await browser('POST', '/api/ai/revise', { projectId: garden.id, current, note: '  ' })).status, 400);
+    assert.equal((await script('POST', '/api/ai/revise', { projectId: garden.id, current, note: 'x' })).status, 403, 'web app only');
+  });
+
+  it('sorts the Inbox with Claude: files into projects, starts new ones, removes duplicates, all as one change', async () => {
+    const ids: Record<string, number> = {};
+    const calls: { scope: InboxScope; revision?: { current: SortProposal; note: string } }[] = [];
+    const sorter: Sorter = async (scope, _context, revision) => {
+      calls.push({ scope, revision });
+      return {
+        summary: 'Filed three tasks and dropped a duplicate.',
+        moves: [
+          { id: ids.compost!, title: 'Buy compost', project: 'garden' },
+          { id: ids.tiles!, title: 'Pick bathroom tiles', project: 'Bathroom' },
+          { id: ids.grout!, title: 'Buy grout', project: 'Bathroom' },
+          { id: ids.vague!, title: 'Call the plumber', project: null },
+          { id: ids.inGarden!, title: 'Not an Inbox task', project: 'Garden' },
+          { id: ids.compost!, title: 'Twice', project: 'Garden' },
+        ],
+        removals: [{ id: ids.dupe!, as: 'dropped', mergedInto: ids.inGarden!, reason: 'Already in Garden.' }],
+      };
+    };
+    const { browser, script, service } = await setup({
+      ai: fakeAi(async () => ({ inbox: [], projects: [] }), undefined, { sorter }),
+      aiKey: GOOD_KEY,
+    });
+    await browser('POST', '/api/login', { password: PASSWORD });
+    assert.equal((await browser('POST', '/api/ai/sort', {})).status, 400, 'nothing to sort');
+    const garden = service.createProject({ name: 'Garden' }, 'web');
+    ids.inGarden = service.createTask({ title: 'Mow the lawn', projectId: garden.id }, 'web').id;
+    ids.compost = service.createTask({ title: 'probably get some compost' }, 'web').id;
+    ids.step = service.createTask({ title: 'Check the size', parentId: ids.compost }, 'web').id;
+    ids.tiles = service.createTask({ title: 'tiles' }, 'web').id;
+    ids.grout = service.createTask({ title: 'grout' }, 'web').id;
+    ids.vague = service.createTask({ title: 'plumber??' }, 'web').id;
+    ids.dupe = service.createTask({ title: 'mow lawn' }, 'web').id;
+    ids.stays = service.createTask({ title: 'Renew passport' }, 'web').id;
+
+    const read = await browser('POST', '/api/ai/sort', { today: '2026-12-02' });
+    assert.equal(read.status, 200);
+    assert.deepEqual(calls[0]!.scope.tasks.map((t) => t.title), ['probably get some compost', 'tiles', 'grout', 'plumber??', 'mow lawn', 'Renew passport']);
+    assert.deepEqual(calls[0]!.scope.projects, [{ id: garden.id, name: 'Garden', deferred: false, tasks: [{ id: ids.inGarden, title: 'Mow the lawn' }] }]);
+    assert.deepEqual(
+      read.body.tasks.map((t: any) => [t.title, t.projectId, t.newProject]),
+      [
+        ['Buy compost', garden.id, null],
+        ['Pick bathroom tiles', null, 'Bathroom'],
+        ['Buy grout', null, 'Bathroom'],
+        ['Call the plumber', null, null],
+        ['Renew passport', null, null],
+      ],
+      'every Inbox task not removed, in order; project names matched ignoring case; others are new',
+    );
+    assert.equal(read.body.tasks[0].before.subtasks, 1);
+    assert.deepEqual(
+      read.body.removals.map((r: any) => [r.id, r.mergedIntoTitle, r.mergedIntoProject]),
+      [[ids.dupe, 'Mow the lawn', 'Garden']],
+    );
+    assert.equal(service.getTask(ids.compost)!.projectId, null, 'a suggestion changes nothing');
+
+    const current = { summary: read.body.summary, tasks: read.body.tasks.map(({ before, ...t }: any) => t), removals: read.body.removals };
+    await browser('POST', '/api/ai/sort', { current, note: 'Leave the tiles in the Inbox' });
+    assert.equal(calls[1]!.revision!.note, 'Leave the tiles in the Inbox');
+    assert.deepEqual(
+      calls[1]!.revision!.current.moves.map((m) => [m.title, m.project]),
+      [['Buy compost', 'Garden'], ['Pick bathroom tiles', 'Bathroom'], ['Buy grout', 'Bathroom'], ['Call the plumber', null]],
+      'only what moves or is renamed, by project name',
+    );
+    assert.equal((await browser('POST', '/api/ai/sort', { current })).status, 400, 'a revision needs a note');
+
+    const applied = await browser('POST', '/api/ai/sort/apply', {
+      tasks: current.tasks,
+      removals: current.removals.map((r: any) => ({ id: r.id, as: r.as })),
+    });
+    assert.equal(applied.status, 200);
+    const bathroom = service.findProjectByName('Bathroom')!;
+    assert.ok(bathroom, 'the new project is made once');
+    assert.equal(service.getTask(ids.compost)!.projectId, garden.id);
+    assert.equal(service.getTask(ids.compost)!.title, 'Buy compost');
+    assert.equal(service.getTask(ids.step)!.projectId, garden.id, 'steps go with their task');
+    assert.deepEqual(service.listTasks({ projectId: bathroom.id }).map((t) => t.title), ['Pick bathroom tiles', 'Buy grout']);
+    assert.equal(service.getTask(ids.vague)!.title, 'Call the plumber');
+    assert.equal(service.getTask(ids.vague)!.projectId, null);
+    assert.equal(service.getTask(ids.dupe)!.status, 'dropped');
+
+    const undone = await browser('POST', `/api/batches/${applied.res.headers.get(BATCH_HEADER)}/undo`);
+    assert.equal(undone.status, 200);
+    assert.equal(service.findProjectByName('Bathroom'), null, 'one undo takes it all back, the new project too');
+    assert.equal(service.getTask(ids.compost)!.projectId, null);
+    assert.equal(service.getTask(ids.dupe)!.status, 'open');
+
+    const notInbox = { tasks: [{ id: ids.inGarden, title: 'x', projectId: null, newProject: null }], removals: [] };
+    assert.equal((await browser('POST', '/api/ai/sort/apply', notInbox)).status, 400);
+    const twice = { tasks: [{ id: ids.tiles, title: 'x', projectId: null, newProject: null }], removals: [{ id: ids.tiles, as: 'dropped' }] };
+    assert.equal((await browser('POST', '/api/ai/sort/apply', twice)).status, 400);
+    assert.equal((await script('POST', '/api/ai/sort', {})).status, 403, 'web app only');
+  });
+
+  it("prioritises the week with Claude: picked tasks go to the top of their lists, and their projects move up", async () => {
+    const ids: Record<string, number> = {};
+    const calls: { scope: PriorityScope; note?: string }[] = [];
+    const prioritiser: Prioritiser = async (scope, _context, revision) => {
+      calls.push({ scope, note: revision?.note });
+      return {
+        summary: 'The meter demo first.',
+        focus: [
+          { id: ids.demo!, reason: 'You said the demo comes first.' },
+          { id: ids.bom!, reason: 'Due Friday.' },
+          { id: ids.step!, reason: 'Not a top-level task.' },
+          { id: ids.demo!, reason: 'Twice.' },
+        ],
+      };
+    };
+    const { browser, script, service } = await setup({
+      ai: fakeAi(async () => ({ inbox: [], projects: [] }), undefined, { prioritiser }),
+      aiKey: GOOD_KEY,
+    });
+    await browser('POST', '/api/login', { password: PASSWORD });
+    const garden = service.createProject({ name: 'Garden' }, 'web');
+    const meter = service.createProject({ name: 'Meter' }, 'web');
+    const parked = service.createProject({ name: 'Parked', status: 'deferred' }, 'web');
+    ids.mow = service.createTask({ title: 'Mow', projectId: garden.id }, 'web').id;
+    ids.case = service.createTask({ title: 'Print the case', projectId: meter.id }, 'web').id;
+    ids.later = service.createTask({ title: 'Later', projectId: meter.id }, 'web').id;
+    service.updateTask(ids.later, { status: 'deferred' }, 'web');
+    ids.bom = service.createTask({ title: 'Do the BOM', projectId: meter.id, dueDate: '2026-12-04' }, 'web').id;
+    ids.demo = service.createTask({ title: 'Demo board', projectId: meter.id }, 'web').id;
+    ids.step = service.createTask({ title: 'Solder it', parentId: ids.demo }, 'web').id;
+    service.createTask({ title: 'Someday', projectId: parked.id }, 'web');
+
+    const read = await browser('POST', '/api/ai/prioritise', { goal: 'Meter demo on Friday', today: '2026-12-02' });
+    assert.equal(read.status, 200);
+    assert.equal(calls[0]!.scope.goal, 'Meter demo on Friday');
+    assert.deepEqual(calls[0]!.scope.lists.map((l) => l.name), ['Garden', 'Meter'], 'active projects with open tasks only');
+    assert.deepEqual(calls[0]!.scope.lists[1]!.tasks.map((t) => [t.title, t.steps]), [['Print the case', 0], ['Do the BOM', 0], ['Demo board', 1]]);
+    assert.deepEqual(
+      read.body.focus.map((f: any) => [f.id, f.title, f.project, f.dueDate]),
+      [[ids.demo, 'Demo board', 'Meter', null], [ids.bom, 'Do the BOM', 'Meter', '2026-12-04']],
+      'sub-tasks and repeats are left out',
+    );
+    const order = () => service.listTasks({ projectId: meter.id }).filter((t) => t.parentId === null).map((t) => t.title);
+    assert.deepEqual(order(), ['Print the case', 'Later', 'Do the BOM', 'Demo board'], 'a suggestion changes nothing');
+
+    await browser('POST', '/api/ai/prioritise', { current: { summary: read.body.summary, focus: read.body.focus }, note: 'BOM first' });
+    assert.equal(calls[1]!.note, 'BOM first');
+
+    const applied = await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.demo, ids.bom], reorderProjects: true });
+    assert.equal(applied.status, 200);
+    assert.deepEqual(order(), ['Demo board', 'Do the BOM', 'Print the case', 'Later']);
+    assert.deepEqual(service.listProjects().map((p) => p.name), ['Meter', 'Garden', 'Parked']);
+    assert.equal(service.getTask(ids.step)!.parentId, ids.demo, 'steps stay with their task');
+
+    await browser('POST', `/api/batches/${applied.res.headers.get(BATCH_HEADER)}/undo`);
+    assert.deepEqual(order(), ['Print the case', 'Later', 'Do the BOM', 'Demo board'], 'one undo puts it all back');
+    assert.deepEqual(service.listProjects().map((p) => p.name), ['Garden', 'Meter', 'Parked']);
+
+    await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom], reorderProjects: false });
+    assert.deepEqual(service.listProjects().map((p) => p.name), ['Garden', 'Meter', 'Parked'], 'projects can stay put');
+    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.step], reorderProjects: false })).status, 400);
+    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom, ids.bom], reorderProjects: false })).status, 400);
+    assert.equal((await script('POST', '/api/ai/prioritise', {})).status, 403, 'web app only');
   });
 
   it("falls back to the format rules, and says so, when Claude can't read the list", async () => {

@@ -4,7 +4,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import { z, ZodError } from 'zod';
 import { LoginThrottle, type AuthStore } from './auth.ts';
 import { clientAddress, digest, isHttps, publicBaseUrl, requireSameOrigin, secretMatches, type ProxyOptions } from './http.ts';
-import { AiError, type Ai, type Scope, type ScopeTask } from './ai.ts';
+import { AiError, type Ai, type InboxScope, type Priorities, type Scope, type ScopeTask, type SortProposal } from './ai.ts';
 import { importParsedList, parseObsidianList, type ParsedList, type ParsedTask } from './import/obsidian.ts';
 import {
   LaterbaseError,
@@ -156,28 +156,84 @@ const ScopeInput = z
     today: z.iso.date().optional(),
   })
   .refine(oneTarget, 'Choose a project or a task');
-/** Claude's proposal as the person left it: ids are existing tasks, null is new. */
+/** Tasks in a proposal as the person left it: ids are existing tasks, null is new. */
+const ProposalTasks = z
+  .array(
+    z.object({
+      id: z.number().int().positive().nullable(),
+      title: TaskTitle,
+      notes: z.string().max(10_000).nullable(),
+      subtasks: z.array(z.object({ id: z.number().int().positive().nullable(), title: TaskTitle })).max(100),
+    }),
+  )
+  .max(500);
+const Removals = z
+  .array(
+    z.object({
+      id: z.number().int().positive(),
+      as: z.enum(['dropped', 'done']),
+      mergedInto: z.number().int().positive().nullable().optional(),
+      reason: z.string().max(1000).optional(),
+    }),
+  )
+  .max(500);
+/** What they'd like Claude to change about its suggestion. */
+const ChangeNote = z.string().trim().min(1, 'Say what you’d like changed').max(1000);
+/** Claude's proposal as the person left it, to apply. */
 const ProposalApply = z
   .strictObject({
     projectId: z.number().int().positive().optional(),
     taskId: z.number().int().positive().optional(),
-    tasks: z
-      .array(
-        z.object({
-          id: z.number().int().positive().nullable(),
-          title: TaskTitle,
-          notes: z.string().max(10_000).nullable(),
-          subtasks: z
-            .array(z.object({ id: z.number().int().positive().nullable(), title: TaskTitle }))
-            .max(100),
-        }),
-      )
-      .max(500),
-    removals: z
-      .array(z.object({ id: z.number().int().positive(), as: z.enum(['dropped', 'done']) }))
-      .max(500),
+    tasks: ProposalTasks,
+    removals: Removals,
   })
   .refine(oneTarget, 'Choose a project or a task');
+/** Ask Claude to change its Tidy or Plan suggestion, as it stands. */
+const ReviseInput = z
+  .strictObject({
+    projectId: z.number().int().positive().optional(),
+    taskId: z.number().int().positive().optional(),
+    goal: z.string().max(2000).optional(),
+    answers: z
+      .array(z.strictObject({ question: z.string().max(500), answer: z.string().max(1000) }))
+      .max(5)
+      .optional(),
+    today: z.iso.date().optional(),
+    current: z.object({ summary: z.string().max(2000), tasks: ProposalTasks, removals: Removals }),
+    note: ChangeNote,
+  })
+  .refine(oneTarget, 'Choose a project or a task');
+/** Where an Inbox task goes: a project, a new project by name, or neither (it stays). */
+const SortRow = z.object({
+  id: z.number().int().positive(),
+  title: TaskTitle,
+  projectId: z.number().int().positive().nullable(),
+  newProject: z.string().trim().min(1, 'A new project needs a name').max(200).nullable(),
+});
+const SortCurrent = z.object({ summary: z.string().max(2000), tasks: z.array(SortRow).max(2000), removals: Removals });
+/** Ask Claude to sort the Inbox; or, with current and note, to change its suggestion. */
+const SortInput = z
+  .strictObject({ today: z.iso.date().optional(), current: SortCurrent.optional(), note: ChangeNote.optional() })
+  .refine((i) => (i.current === undefined) === (i.note === undefined), 'Send the suggestion with what to change');
+const SortApply = z.strictObject({ tasks: z.array(SortRow).max(2000), removals: Removals });
+const PrioritiesCurrent = z.object({
+  summary: z.string().max(2000),
+  focus: z.array(z.object({ id: z.number().int().positive(), reason: z.string().max(500) })).max(50),
+});
+/** Ask Claude for the week's priorities; or, with current and note, to change its suggestion. */
+const PrioritiseInput = z
+  .strictObject({
+    goal: z.string().max(2000).optional(),
+    today: z.iso.date().optional(),
+    current: PrioritiesCurrent.optional(),
+    note: ChangeNote.optional(),
+  })
+  .refine((i) => (i.current === undefined) === (i.note === undefined), 'Send the suggestion with what to change');
+/** The tasks to put first, most important first; and whether projects with them move up too. */
+const PrioritiseApply = z.strictObject({
+  focus: z.array(z.number().int().positive()).min(1, 'Pick at least one task').max(50),
+  reorderProjects: z.boolean(),
+});
 const AiKeyInput = z.strictObject({
   key: z
     .string()
@@ -527,22 +583,24 @@ export function createApp(options: AppOptions): Hono<Env> {
     return c.json(await askClaude(() => ai.taskTidier(key)(task, { today: today(input) })));
   });
 
+  /** A task as Claude reads it, with its open sub-tasks. */
+  const scopeTask = (t: { id: number; title: string; notes: string; dueDate: string | null }): ScopeTask => ({
+    id: t.id,
+    title: t.title,
+    notes: t.notes,
+    dueDate: t.dueDate,
+    subtasks: openSubtasks(t.id).map((s) => ({ id: s.id, title: s.title, notes: s.notes })),
+  });
+
   /** A project's open tasks, or one top-level task with its open sub-tasks: what Claude may change. */
   const scopeFor = (input: { projectId?: number; taskId?: number; goal?: string }) => {
-    const withSubtasks = (t: { id: number; title: string; notes: string; dueDate: string | null }): ScopeTask => ({
-      id: t.id,
-      title: t.title,
-      notes: t.notes,
-      dueDate: t.dueDate,
-      subtasks: openSubtasks(t.id).map((s) => ({ id: s.id, title: s.title, notes: s.notes })),
-    });
     if (input.projectId !== undefined) {
       const project = service.getProject(input.projectId);
       if (!project) throw new LaterbaseError(404, 'No such project');
       const top = service
         .listTasks({ projectId: project.id, statuses: ['open', 'deferred'], limit: 10_000 })
         .filter((t) => t.parentId === null);
-      const scope: Scope = { kind: 'project', name: project.name, project: null, tasks: top.map(withSubtasks), goal: input.goal ?? '' };
+      const scope: Scope = { kind: 'project', name: project.name, project: null, tasks: top.map(scopeTask), goal: input.goal ?? '' };
       return { scope, projectId: project.id as number | null };
     }
     const task = service.getTask(input.taskId!);
@@ -552,7 +610,7 @@ export function createApp(options: AppOptions): Hono<Env> {
       kind: 'task',
       name: task.title,
       project: projectName(task.projectId),
-      tasks: [withSubtasks(task)],
+      tasks: [scopeTask(task)],
       goal: input.goal ?? '',
     };
     return { scope, projectId: task.projectId };
@@ -595,6 +653,13 @@ export function createApp(options: AppOptions): Hono<Env> {
         return false;
       }),
     }));
+    // A top-level task listed with nothing changed is noise in the review.
+    const top = new Map(scope.tasks.map((t) => [t.id, t]));
+    const unchanged = (t: T['tasks'][number]) => {
+      const was = t.id === null ? undefined : top.get(t.id);
+      return !!was && t.subtasks.length === 0 && t.title === was.title && (t.notes === null || t.notes === was.notes);
+    };
+    if (!strict) tasks = tasks.filter((t) => !unchanged(t));
     return { ...p, tasks: [...tasks, ...lifted], removals };
   };
 
@@ -656,6 +721,27 @@ export function createApp(options: AppOptions): Hono<Env> {
     return c.json(annotate(scope, checked));
   });
 
+  /** Claude's suggestion changed as they asked, from the suggestion as they left it. Changes nothing. */
+  app.post('/api/ai/revise', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, ReviseInput);
+    const { scope } = scopeFor(input);
+    const current = checkProposal(
+      scope,
+      {
+        summary: input.current.summary,
+        tasks: input.current.tasks,
+        removals: input.current.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto ?? null, reason: r.reason ?? '' })),
+      },
+      false,
+    );
+    const revised = await askClaude(() =>
+      ai.reviser(key)(scope, { current, note: input.note }, { today: today(input), answers: input.answers ?? [] }),
+    );
+    return c.json(annotate(scope, checkProposal(scope, revised, false)));
+  });
+
   /**
    * Applies a tidy-up or plan, as the person left it, in one change: edits and
    * moves, new tasks, then removals. Tasks it doesn't list are left alone.
@@ -693,6 +779,262 @@ export function createApp(options: AppOptions): Hono<Env> {
         for (const r of ordered) {
           const cur = service.getTask(r.id)!;
           if (cur.status !== r.as) service.updateTask(r.id, { status: r.as }, who);
+        }
+      }),
+    );
+    return c.json({ ok: true });
+  });
+
+  // ---- Sort the Inbox with Claude: a suggestion; /api/ai/sort/apply writes what the person confirmed ----
+
+  /** The Inbox's open tasks, and the projects they could go to with their open tasks (for context). */
+  const inboxScope = () => {
+    const tasks = service
+      .listTasks({ projectId: 'inbox', statuses: ['open', 'deferred'], limit: 10_000 })
+      .filter((t) => t.parentId === null)
+      .map(scopeTask);
+    const projects = service.listProjects({ statuses: ['active', 'deferred'] }).map((p) => ({
+      id: p.id,
+      name: p.name,
+      deferred: p.status === 'deferred',
+      tasks: service
+        .listTasks({ projectId: p.id, statuses: ['open'], limit: 10_000 })
+        .filter((t) => t.parentId === null)
+        .slice(0, 100)
+        .map((t) => ({ id: t.id, title: t.title })),
+    }));
+    return { tasks, projects } satisfies InboxScope;
+  };
+  type Inbox = ReturnType<typeof inboxScope>;
+  type SortRowT = z.infer<typeof SortRow>;
+  type RemovalT = { id: number; as: 'dropped' | 'done'; mergedInto: number | null; reason: string };
+
+  /**
+   * Makes a sort suggestion safe to show: Inbox ids only, each once, and project
+   * names matched to their projects (anything else is a new project). Every
+   * Inbox task not removed gets a row, so the review shows the whole Inbox.
+   */
+  const checkSort = (inbox: Inbox, p: { summary: string; rows: SortRowT[]; removals: RemovalT[] }) => {
+    const ids = new Set(inbox.tasks.map((t) => t.id));
+    const used = new Set<number>();
+    const take = (id: number) => ids.has(id) && !used.has(id) && (used.add(id), true);
+    const removals = p.removals.filter((r) => take(r.id));
+    const removed = new Set(removals.map((r) => r.id));
+    const rows = new Map(p.rows.filter((r) => take(r.id)).map((r) => [r.id, r]));
+    const known = new Map<number, { title: string; project: string | null }>();
+    for (const t of inbox.tasks) known.set(t.id, { title: t.title, project: null });
+    for (const project of inbox.projects) for (const t of project.tasks) known.set(t.id, { title: t.title, project: project.name });
+    const projectIds = new Set(inbox.projects.map((x) => x.id));
+    return {
+      summary: p.summary,
+      tasks: inbox.tasks
+        .filter((t) => !removed.has(t.id))
+        .map((t) => {
+          const row = rows.get(t.id);
+          const projectId = row?.projectId != null && projectIds.has(row.projectId) ? row.projectId : null;
+          return {
+            id: t.id,
+            title: row?.title ?? t.title,
+            projectId,
+            newProject: projectId === null ? (row?.newProject ?? null) : null,
+            before: { title: t.title, notes: t.notes, subtasks: t.subtasks.length },
+          };
+        }),
+      removals: removals.map((r) => {
+        const t = inbox.tasks.find((x) => x.id === r.id)!;
+        const into = r.mergedInto !== null && r.mergedInto !== r.id && !removed.has(r.mergedInto) ? known.get(r.mergedInto) : undefined;
+        return {
+          ...r,
+          mergedInto: into ? r.mergedInto : null,
+          mergedIntoTitle: into?.title ?? null,
+          mergedIntoProject: into?.project ?? null,
+          before: { title: t.title, notes: t.notes, subtasks: t.subtasks.length },
+        };
+      }),
+    };
+  };
+
+  /** Claude's answer in the review's shape: a project named by Claude becomes its id, or a new project. */
+  const fromSortProposal = (inbox: Inbox, p: SortProposal) => ({
+    summary: p.summary,
+    removals: p.removals,
+    rows: p.moves.map((m) => {
+      const name = m.project?.trim() ?? '';
+      const match = name ? inbox.projects.find((x) => x.name.toLowerCase() === name.toLowerCase()) : undefined;
+      // A name matching an archived project would clash, so that task stays in the Inbox.
+      const archived = !match && name ? service.findProjectByName(name) : null;
+      return {
+        id: m.id,
+        title: m.title,
+        projectId: match?.id ?? null,
+        newProject: !match && name && !archived ? name : null,
+      };
+    }),
+  });
+
+  /** The review as Claude reads it: only what moves or changes, by project name. */
+  const toSortProposal = (inbox: Inbox, current: z.infer<typeof SortCurrent>): SortProposal => ({
+    summary: current.summary,
+    moves: current.tasks
+      .filter((r) => r.projectId !== null || r.newProject !== null || r.title !== inbox.tasks.find((t) => t.id === r.id)?.title)
+      .map((r) => ({
+        id: r.id,
+        title: r.title,
+        project: r.newProject ?? inbox.projects.find((x) => x.id === r.projectId)?.name ?? null,
+      })),
+    removals: current.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto ?? null, reason: r.reason ?? '' })),
+  });
+
+  /** Claude's suggestion for where each Inbox task goes, or that suggestion changed as asked. Changes nothing. */
+  app.post('/api/ai/sort', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, SortInput);
+    const inbox = inboxScope();
+    if (inbox.tasks.length === 0) throw new LaterbaseError(400, 'The Inbox is empty');
+    const revision = input.current && input.note ? { current: toSortProposal(inbox, input.current), note: input.note } : undefined;
+    const proposal = await askClaude(() => ai.sorter(key)(inbox, { today: today(input) }, revision));
+    return c.json(checkSort(inbox, fromSortProposal(inbox, proposal)));
+  });
+
+  /** Files, renames and removes Inbox tasks as the person left the suggestion, in one change. */
+  app.post('/api/ai/sort/apply', async (c) => {
+    const input = await body(c, SortApply);
+    const inbox = new Map(inboxScope().tasks.map((t) => [t.id, t]));
+    const used = new Set<number>();
+    for (const { id } of [...input.tasks, ...input.removals]) {
+      if (!inbox.has(id) || used.has(id)) throw new LaterbaseError(400, "That includes a task that isn't in the Inbox, or one twice");
+      used.add(id);
+    }
+    const who = actor(c);
+    change(c, () =>
+      service.batch(who, () => {
+        const made = new Map<string, number>();
+        const projectFor = (row: SortRowT) => {
+          if (row.newProject === null) {
+            if (row.projectId === null) return null;
+            const project = service.getProject(row.projectId);
+            if (!project || project.status === 'archived') throw new LaterbaseError(400, 'That project is archived or gone');
+            return project.id;
+          }
+          const name = row.newProject.replace(/\s+/g, ' ');
+          const known = made.get(name.toLowerCase()) ?? service.findProjectByName(name)?.id;
+          if (known !== undefined) {
+            if (service.getProject(known)!.status === 'archived') {
+              throw new LaterbaseError(409, `There's an archived project called "${name}". Pick another name`);
+            }
+            return known;
+          }
+          const id = service.createProject({ name }, who).id;
+          made.set(name.toLowerCase(), id);
+          return id;
+        };
+        for (const row of input.tasks) {
+          const cur = inbox.get(row.id)!;
+          const projectId = projectFor(row);
+          const patch: { title?: string; projectId?: number } = {};
+          if (row.title !== cur.title) patch.title = row.title;
+          if (projectId !== null) patch.projectId = projectId;
+          if (Object.keys(patch).length > 0) service.updateTask(row.id, patch, who);
+        }
+        for (const r of input.removals) service.updateTask(r.id, { status: r.as }, who);
+      }),
+    );
+    return c.json({ ok: true });
+  });
+
+  // ---- The week's priorities with Claude: a suggestion; /api/ai/prioritise/apply reorders ----
+
+  /** The Inbox and every active project, with their open top-level tasks in order. */
+  const openLists = () => {
+    const top = (projectId: number | 'inbox') =>
+      service.listTasks({ projectId, statuses: ['open'], limit: 10_000 }).filter((t) => t.parentId === null);
+    return [
+      { id: null as number | null, name: null as string | null, tasks: top('inbox') },
+      ...service.listProjects({ statuses: ['active'] }).map((p) => ({ id: p.id as number | null, name: p.name as string | null, tasks: top(p.id) })),
+    ].filter((l) => l.tasks.length > 0);
+  };
+
+  /** Claude's picks for the review: open top-level tasks only, each once, with where they are. */
+  const checkPriorities = (lists: ReturnType<typeof openLists>, p: Priorities) => {
+    const known = new Map(lists.flatMap((l) => l.tasks.map((t) => [t.id, { t, l }] as const)));
+    const used = new Set<number>();
+    return {
+      summary: p.summary,
+      focus: p.focus
+        .filter((f) => known.has(f.id) && !used.has(f.id) && (used.add(f.id), true))
+        .slice(0, 20)
+        .map((f) => {
+          const { t, l } = known.get(f.id)!;
+          return { id: f.id, reason: f.reason, title: t.title, dueDate: t.dueDate, projectId: l.id, project: l.name };
+        }),
+    };
+  };
+
+  /** What matters most over the next week or so, from what they need to achieve. Changes nothing. */
+  app.post('/api/ai/prioritise', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, PrioritiseInput);
+    const lists = openLists();
+    if (lists.length === 0) throw new LaterbaseError(400, 'There are no open tasks to prioritise');
+    const scope = {
+      goal: input.goal ?? '',
+      lists: lists.map((l) => ({
+        name: l.name,
+        tasks: l.tasks.map((t) => ({
+          id: t.id,
+          title: t.title,
+          notes: t.notes,
+          dueDate: t.dueDate,
+          steps: openSubtasks(t.id).filter((s) => s.status === 'open').length,
+        })),
+      })),
+    };
+    const revision = input.current && input.note ? { current: input.current, note: input.note } : undefined;
+    const picked = await askClaude(() => ai.prioritiser(key)(scope, { today: today(input) }, revision));
+    const checked = checkPriorities(lists, picked);
+    if (checked.focus.length === 0) throw new LaterbaseError(502, "Claude couldn't pick anything out");
+    return c.json(checked);
+  });
+
+  /**
+   * Puts the chosen tasks at the top of their lists, most important first (the
+   * rest keep their order), and optionally moves projects with chosen tasks up,
+   * in one change.
+   */
+  app.post('/api/ai/prioritise/apply', async (c) => {
+    const input = await body(c, PrioritiseApply);
+    const lists = openLists();
+    const listOf = new Map(lists.flatMap((l) => l.tasks.map((t) => [t.id, l] as const)));
+    if (new Set(input.focus).size !== input.focus.length || input.focus.some((id) => !listOf.has(id))) {
+      throw new LaterbaseError(400, "That includes a task that isn't open, or one twice");
+    }
+    const rank = new Map(input.focus.map((id, i) => [id, i]));
+    const who = actor(c);
+    change(c, () =>
+      service.batch(who, () => {
+        for (const l of lists) {
+          if (!l.tasks.some((t) => rank.has(t.id))) continue;
+          // Deferred tasks keep their place among the rest.
+          const all = service
+            .listTasks({ projectId: l.id ?? 'inbox', statuses: ['open', 'deferred'], limit: 10_000 })
+            .filter((t) => t.parentId === null);
+          const picked = all.filter((t) => rank.has(t.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+          const ordered = [...picked, ...all.filter((t) => !rank.has(t.id))];
+          const base = Math.min(...all.map((t) => t.sortOrder));
+          ordered.forEach((t, i) => {
+            if (t.sortOrder !== base + i) service.updateTask(t.id, { sortOrder: base + i }, who);
+          });
+        }
+        if (input.reorderProjects) {
+          const best = (projectId: number) =>
+            Math.min(1e9, ...input.focus.filter((id) => listOf.get(id)!.id === projectId).map((id) => rank.get(id)!));
+          const active = service.listProjects({ statuses: ['active'] });
+          const ordered = active.map((p, i) => ({ p, i })).sort((a, b) => best(a.p.id) - best(b.p.id) || a.i - b.i);
+          ordered.forEach(({ p }, i) => {
+            if (p.sortOrder !== i + 1) service.updateProject(p.id, { sortOrder: i + 1 }, who);
+          });
         }
       }),
     );

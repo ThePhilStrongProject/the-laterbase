@@ -88,6 +88,57 @@ export type Planner = {
   plan(scope: Scope, answers: PlanAnswer[], context: { today: string }): Promise<Proposal>;
 };
 
+/** What they asked Claude to change about its suggestion, as it stands now (they may have edited it). */
+export type Revision<P> = { current: P; note: string };
+
+/** Revises a Tidy or Plan suggestion as asked. */
+export type Reviser = (
+  scope: Scope,
+  revision: Revision<Proposal>,
+  context: { today: string; answers: PlanAnswer[] },
+) => Promise<Proposal>;
+
+/** The Inbox, and the projects its tasks could go to (with their open tasks, to spot duplicates). */
+export type InboxScope = {
+  tasks: ScopeTask[];
+  projects: { name: string; deferred: boolean; tasks: { id: number; title: string }[] }[];
+};
+
+/**
+ * Claude's suggestion for the Inbox: tasks to file (into a project by name,
+ * existing or new; null keeps it in the Inbox, for a rename only) and tasks to
+ * remove. Inbox tasks not listed stay as they are.
+ */
+export type SortProposal = {
+  summary: string;
+  moves: { id: number; title: string; project: string | null }[];
+  removals: { id: number; as: 'dropped' | 'done'; mergedInto: number | null; reason: string }[];
+};
+
+/** Sorts the Inbox into projects; given a revision, changes its earlier suggestion as asked. */
+export type Sorter = (
+  scope: InboxScope,
+  context: { today: string },
+  revision?: Revision<SortProposal>,
+) => Promise<SortProposal>;
+
+/** Every open list (the Inbox is the one with no name), for working out the week's priorities. */
+export type PriorityScope = {
+  /** What they need to achieve over the next week or so (may be empty). */
+  goal: string;
+  lists: {
+    name: string | null;
+    tasks: { id: number; title: string; notes: string; dueDate: string | null; steps: number }[];
+  }[];
+};
+/** The tasks that matter most over the next week, most important first, each with a short reason. */
+export type Priorities = { summary: string; focus: { id: number; reason: string }[] };
+export type Prioritiser = (
+  scope: PriorityScope,
+  context: { today: string },
+  revision?: Revision<Priorities>,
+) => Promise<Priorities>;
+
 export class AiError extends Error {}
 
 /** What the app needs from its AI, given whichever key is current. */
@@ -97,6 +148,9 @@ export type Ai = {
   taskTidier(apiKey: string): TaskTidier;
   tidier(apiKey: string): Tidier;
   planner(apiKey: string): Planner;
+  reviser(apiKey: string): Reviser;
+  sorter(apiKey: string): Sorter;
+  prioritiser(apiKey: string): Prioritiser;
   /** Resolves if Claude accepts the key; throws AiError (with a reason to show) if not. */
   checkKey(apiKey: string): Promise<void>;
 };
@@ -277,6 +331,59 @@ ${CHANGES}
 
 ${STYLE}`;
 
+/** Added to the system prompt when they ask for a change to a suggestion. */
+const REVISE = `They've looked at your suggestion and want something changed. You're given the suggestion as it stands (they may have edited it themselves) and what they asked for. Return the whole suggestion again with their change made. Keep everything else as it stands, their own edits included, unless what they asked means changing it too. Update the summary to describe the whole suggestion.`;
+
+const REVISE_SYSTEM = `You suggested changes to part of someone's to-do app (a whole project, or one task and its sub-tasks), for them to check before anything changes.
+
+${REVISE}
+
+${CHANGES}
+
+${STYLE}`;
+
+const SORT_SYSTEM = `You sort someone's to-do Inbox: things they jotted down quickly, to file into their projects. They check your suggestion before anything moves.
+
+How to answer:
+- moves: Inbox tasks to file, by id. project: one of their project names exactly as given, or the name of a new project. Inbox tasks you don't list stay in the Inbox as they are.
+- File a task only where it plainly belongs. If no project fits, leave it out: it's fine for things to stay in the Inbox.
+- Suggest a new project only when two or more Inbox tasks clearly belong together and none of their projects fits. Name it in a word or two, in their terms, and use exactly the same name for each task that goes in it.
+- Prefer active projects. Use a deferred one only if a task plainly belongs there.
+- title: the task's title as it is, or clearer if it's vague or messy: a short action in their words, about 8 words at most. Never change what it means or add facts. To rename a task without filing it, list it with project null.
+- removals: Inbox tasks that duplicate one already in a project ("dropped", with mergedInto set to that task's id), or whose notes show they're finished ("done"). Give a short reason for each. Be conservative: when in doubt, keep it.
+- Only Inbox tasks can be moved or removed; the projects' tasks are there so you know what each project is about. Use each Inbox id at most once.
+- summary: one short sentence, e.g. "Filed 9 tasks into 4 projects, started a Bathroom project for 3 of them and dropped a duplicate." If little fits anywhere, say so.
+
+Plain text in British English: no Markdown or emoji.`;
+
+const PRIORITISE_SYSTEM = `You help someone decide what to work on over roughly the next week, from their to-do lists. They check your answer before anything changes. The tasks you pick go to the top of their lists, in your order.
+
+- focus: the tasks that matter most over the next week, most important first, each with a short reason of a few words, starting with a capital letter ("Due Friday", "The board order waits on it", "You said the demo comes first"). Say dates as days ("due Friday", "overdue since Tuesday"), never as YYYY-MM-DD: the app shows the date itself. Usually 3 to 10 across all their lists; fewer if that's all that matters this week.
+- Go by what they say they need to achieve first, then deadlines (overdue, then due soon), then what other work waits on.
+- Only pick what really belongs in the next week or so. Big pieces of work still count: they'll be started, not finished.
+- Use only tasks from their lists, by id, each once. Never invent tasks.
+- summary: one short sentence on the week, e.g. "The demo board comes first, then the overdue BOM and the supplier call."
+
+Plain text in British English: no Markdown or emoji.`;
+
+const PrioritiesShape = z.object({
+  summary: z.string(),
+  focus: z.array(z.object({ id: z.number().int(), reason: z.string() })),
+});
+
+const SortShape = z.object({
+  summary: z.string(),
+  moves: z.array(z.object({ id: z.number().int(), title: z.string(), project: z.string().nullable() })),
+  removals: z.array(
+    z.object({
+      id: z.number().int(),
+      as: z.enum(['dropped', 'done']),
+      mergedInto: z.number().int().nullable(),
+      reason: z.string(),
+    }),
+  ),
+});
+
 const QuestionsShape = z.object({
   questions: z.array(z.object({ question: z.string(), choices: z.array(z.string()) })),
 });
@@ -325,14 +432,62 @@ function describeScope(scope: Scope, today: string): string {
     .join('\n\n');
 }
 
-/** Asks for a proposal, streaming (it can be long), and tidies Claude's wording. */
-async function propose(client: Anthropic, model: string, system: string, content: string): Promise<Proposal> {
+/** The Inbox as Claude reads it, with each project and its open tasks for context. */
+function describeInbox(scope: InboxScope, today: string): string {
+  const task = (t: ScopeTask) =>
+    [
+      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}`,
+      t.notes.trim() ? `    notes: ${oneLine(t.notes)}` : null,
+      ...t.subtasks.map((s) => `    - ${s.title}`),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  const project = (p: InboxScope['projects'][number]) =>
+    [`${p.name}${p.deferred ? ' (deferred)' : ''}`, ...p.tasks.map((t) => `    [${t.id}] ${t.title}`)].join('\n');
+  return [
+    `Today is ${today}.`,
+    `Their Inbox:\n${scope.tasks.map(task).join('\n')}`,
+    scope.projects.length
+      ? `Their projects, with open tasks:\n${scope.projects.map(project).join('\n')}`
+      : 'They have no projects yet.',
+  ].join('\n\n');
+}
+
+/** Every open list as Claude reads it, for the week's priorities. */
+function describeLists(scope: PriorityScope, today: string): string {
+  const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+  const task = (t: PriorityScope['lists'][number]['tasks'][number]) =>
+    [
+      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}${t.steps ? ` (${t.steps} ${t.steps === 1 ? 'step' : 'steps'})` : ''}`,
+      t.notes.trim() ? `    notes: ${oneLine(t.notes).slice(0, 300)}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  return [
+    `Today is ${weekday} ${today}.`,
+    ...scope.lists.map((l) => `${l.name ?? 'Inbox (not sorted into a project yet)'}:\n${l.tasks.map(task).join('\n')}`),
+    scope.goal.trim() ? `What they need to achieve over the next week or so: ${scope.goal.trim()}` : 'They didn’t say what they need to achieve, so go by deadlines and what other work waits on.',
+  ].join('\n\n');
+}
+
+/** Their earlier suggestion and what they'd like changed, to add to the request. */
+const describeRevision = (revision: Revision<unknown>) =>
+  `Your suggestion as it stands:\n${JSON.stringify(revision.current, null, 1)}\n\nWhat they want changed: ${revision.note.trim()}`;
+
+/** A streamed, structured answer: it can be long. */
+async function streamed<S extends z.ZodType>(
+  client: Anthropic,
+  model: string,
+  shape: S,
+  system: string,
+  content: string,
+): Promise<z.infer<S>> {
   const response = await callClaude(() =>
     client.messages
       .stream({
         model,
         max_tokens: 32000,
-        output_config: { effort: 'medium', format: zodOutputFormat(ProposalShape) },
+        output_config: { effort: 'medium', format: zodOutputFormat(shape) },
         system,
         messages: [{ role: 'user', content }],
       })
@@ -341,12 +496,19 @@ async function propose(client: Anthropic, model: string, system: string, content
   if (response.stop_reason === 'refusal') throw new AiError('Claude declined to read it');
   if (response.stop_reason === 'max_tokens') throw new AiError('it’s too big to do in one go');
   const text = response.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('');
-  let parsed: z.infer<typeof ProposalShape>;
   try {
-    parsed = ProposalShape.parse(JSON.parse(text));
+    return shape.parse(JSON.parse(text));
   } catch {
     throw new AiError('Claude’s answer couldn’t be read');
   }
+}
+
+const removalsFrom = (removals: SortProposal['removals']) =>
+  removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto, reason: clean(r.reason) }));
+
+/** Asks for a proposal and tidies Claude's wording. */
+async function propose(client: Anthropic, model: string, system: string, content: string): Promise<Proposal> {
+  const parsed = await streamed(client, model, ProposalShape, system, content);
   return {
     summary: clean(parsed.summary),
     tasks: parsed.tasks
@@ -357,7 +519,7 @@ async function propose(client: Anthropic, model: string, system: string, content
         subtasks: t.subtasks.map((s) => ({ id: s.id, title: clean(s.title) })).filter((s) => s.title),
       }))
       .filter((t) => t.title),
-    removals: parsed.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto, reason: clean(r.reason) })),
+    removals: removalsFrom(parsed.removals),
   };
 }
 
@@ -430,15 +592,59 @@ export function claudePlanner(options: { apiKey?: string; model?: string } = {})
         .slice(0, 3);
     },
     plan(scope, answers, { today }) {
-      const answered = answers.filter((a) => a.answer.trim());
-      const content = [
-        describeScope(scope, today),
-        answered.length ? `Their answers:\n${answered.map((a) => `- ${a.question} ${a.answer.trim()}`).join('\n')}` : null,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const content = [describeScope(scope, today), withAnswers(answers)].filter(Boolean).join('\n\n');
       return propose(client, model, PLAN_SYSTEM, content);
     },
+  };
+}
+
+const withAnswers = (answers: PlanAnswer[]) => {
+  const answered = answers.filter((a) => a.answer.trim());
+  return answered.length ? `Their answers:\n${answered.map((a) => `- ${a.question} ${a.answer.trim()}`).join('\n')}` : null;
+};
+
+/** A Reviser that asks Claude. */
+export function claudeReviser(options: { apiKey?: string; model?: string } = {}): Reviser {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 120_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return (scope, revision, { today, answers }) => {
+    const content = [describeScope(scope, today), withAnswers(answers), describeRevision(revision)]
+      .filter(Boolean)
+      .join('\n\n');
+    return propose(client, model, REVISE_SYSTEM, content);
+  };
+}
+
+/** A Sorter that asks Claude. Its ids and project names are checked by the caller. */
+export function claudeSorter(options: { apiKey?: string; model?: string } = {}): Sorter {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 120_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return async (scope, { today }, revision) => {
+    const system = revision ? `${SORT_SYSTEM}\n\n${REVISE}` : SORT_SYSTEM;
+    const content = [describeInbox(scope, today), revision ? describeRevision(revision) : null].filter(Boolean).join('\n\n');
+    const parsed = await streamed(client, model, SortShape, system, content);
+    return {
+      summary: clean(parsed.summary),
+      moves: parsed.moves
+        .map((m) => ({ id: m.id, title: clean(m.title), project: m.project && clean(m.project) ? clean(m.project).slice(0, 200) : null }))
+        .filter((m) => m.title),
+      removals: removalsFrom(parsed.removals),
+    };
+  };
+}
+
+/** A Prioritiser that asks Claude. Its ids are checked by the caller. */
+export function claudePrioritiser(options: { apiKey?: string; model?: string } = {}): Prioritiser {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 120_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return async (scope, { today }, revision) => {
+    const system = revision ? `${PRIORITISE_SYSTEM}\n\n${REVISE}` : PRIORITISE_SYSTEM;
+    const content = [describeLists(scope, today), revision ? describeRevision(revision) : null].filter(Boolean).join('\n\n');
+    const parsed = await streamed(client, model, PrioritiesShape, system, content);
+    return {
+      summary: clean(parsed.summary),
+      focus: parsed.focus.map((f) => ({ id: f.id, reason: clean(f.reason).replace(/^\p{Ll}/u, (c) => c.toUpperCase()) })),
+    };
   };
 }
 
@@ -504,6 +710,9 @@ export function claudeAi(options: { model?: string } = {}): Ai {
     task: TaskTidier;
     tidier: Tidier;
     planner: Planner;
+    reviser: Reviser;
+    sorter: Sorter;
+    prioritiser: Prioritiser;
   } | null = null;
   const forKey = (apiKey: string) => {
     if (cached?.key !== apiKey) {
@@ -514,6 +723,9 @@ export function claudeAi(options: { model?: string } = {}): Ai {
         task: claudeTaskTidier({ apiKey, model }),
         tidier: claudeTidier({ apiKey, model }),
         planner: claudePlanner({ apiKey, model }),
+        reviser: claudeReviser({ apiKey, model }),
+        sorter: claudeSorter({ apiKey, model }),
+        prioritiser: claudePrioritiser({ apiKey, model }),
       };
     }
     return cached;
@@ -524,6 +736,9 @@ export function claudeAi(options: { model?: string } = {}): Ai {
     taskTidier: (apiKey) => forKey(apiKey).task,
     tidier: (apiKey) => forKey(apiKey).tidier,
     planner: (apiKey) => forKey(apiKey).planner,
+    reviser: (apiKey) => forKey(apiKey).reviser,
+    sorter: (apiKey) => forKey(apiKey).sorter,
+    prioritiser: (apiKey) => forKey(apiKey).prioritiser,
     async checkKey(apiKey) {
       // Looking up the model is free, and needs a key that works.
       const client = new Anthropic({ apiKey, timeout: 15_000, maxRetries: 0 });

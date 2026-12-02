@@ -1,6 +1,6 @@
 // Keeps the app shell available so the app opens even with a bad signal.
 // Pages and files: network first, cached copy if offline. The API is never cached.
-const CACHE = 'laterbase-shell-v3';
+const CACHE = 'laterbase-shell-v4';
 const SHELL = [
   '/',
   '/app.js',

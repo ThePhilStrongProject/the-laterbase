@@ -49,6 +49,25 @@ directly in a chat, and its changes land in History to undo.)
   (`POST /api/ai/tidy`, `/api/ai/plan/questions`, `/api/ai/plan`, then
   `/api/ai/apply`). Claude is told to be brief and plain, to never invent
   facts, and to be conservative about removing anything.
+- **Sort the Inbox**: the Inbox's "Sort" button has Claude suggest where each
+  task belongs: one of your projects, a new project when several tasks clearly
+  belong together, or staying in the Inbox. It can also tidy a messy title and
+  drop a task that duplicates one already in a project. The review groups the
+  Inbox by destination; change any task's place or title, rename a new
+  project, or keep anything it would remove. "Apply" is one undoable change,
+  new projects included (`POST /api/ai/sort`, then `/api/ai/sort/apply`).
+- **Prioritise the week**: say what needs achieving over the next week or so
+  (optional, remembered on the device) and Claude picks the tasks that matter
+  most from every active list, in order, each with a short reason. Reorder or
+  leave any out; "Put these first" moves them to the top of their lists, and
+  their projects up unless you untick it, as one undoable change
+  (`POST /api/ai/prioritise`, then `/api/ai/prioritise/apply`). Order is the
+  only priority the app keeps: no priority field.
+- **Change it**: under every suggestion (Tidy, Plan, Sort, Prioritise), tell
+  Claude what to change ("fewer steps", "leave the garden ones alone"). It
+  revises the suggestion as it stands, your own edits included; "Back"
+  restores the one before (`POST /api/ai/revise` for Tidy and Plan; Sort and
+  Prioritise take the current suggestion and a note on their own endpoint).
 - **Tidy a draft**: in the new-task form, "Tidy with Claude" fills in a
   clearer title, a short description and steps (`POST /api/ai/task`).
 - **Bring in a list**: paste a list in any format. With a key Claude reads
@@ -95,10 +114,18 @@ labels. The three fonts are bundled in `public/fonts` (Latin only, SIL Open
 Font License), so the app makes no outside requests and works offline. Light
 and dark follow the device.
 
-Phones get one column with a top bar, and tasks open in a bottom sheet. From
+Phones get one column with a top bar (History and Settings as icons when it's
+narrow), and tasks open in a bottom sheet. From
 1100px wide there's a sidebar (views, every list with its open count, the
 "show done" toggle), project cards sit side by side, and a task opens in a
 panel beside the board so the board stays usable.
+
+**Clarity** is a calmer view of the same lists: only what needs you over the
+next week, which is the top three open tasks of each active project (the order
+Prioritise sets) plus anything due within seven days; the Inbox shows only
+what's due, with a nudge for the rest to sort. Below that, the next couple of
+tasks fade out under frosted glass with "N more in …", which opens the list in
+Tasks, so there's clearly more without it being daunting.
 
 ## Data model
 
@@ -157,5 +184,6 @@ same batch, so a single undo restores them all.
 
 - WhatsApp (Business API needs a separate number and approved templates;
   unofficial libraries risk a ban).
-- Multiple users, sharing, tags, priorities, recurring tasks. Revisit only if
+- Multiple users, sharing, tags, priority fields, recurring tasks. (Each
+  list's order is the priority; Prioritise sets it.) Revisit only if
   actually missed.

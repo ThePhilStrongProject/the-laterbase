@@ -523,6 +523,30 @@ a.button.dark {
   color: var(--on-bar);
 }
 
+.tab {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tab .i {
+  display: none;
+}
+
+@media (max-width: 520px) {
+  .tab.minor .tab-label {
+    display: none;
+  }
+
+  .tab.minor .i {
+    display: block;
+  }
+
+  .tab.minor,
+  .tab.minor.on {
+    padding: 0 11px;
+  }
+}
+
 @media (max-width: 400px) {
   #app {
     padding-left: 12px;
@@ -2843,6 +2867,384 @@ textarea.tidy-title {
 .badge.done-badge {
   background: var(--ok-soft);
   color: var(--ok-ink);
+}
+
+/* "Change it": ask Claude to revise its suggestion. */
+.change-it {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1.5px dashed var(--violet-soft);
+  border-radius: 16px;
+}
+
+.change-it .label {
+  margin: 0;
+}
+
+.change-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.change-row input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.change-row button {
+  flex: none;
+}
+
+.change-it .link {
+  justify-self: start;
+  min-height: 36px;
+  padding: 0;
+}
+
+.change-it .error {
+  margin: 0;
+}
+
+/* Sort the Inbox: tasks grouped by where they'd go. */
+.section-head .sort-chip {
+  min-height: 34px;
+  margin-right: 4px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.sort-groups {
+  display: grid;
+  gap: 18px;
+}
+
+.sort-group {
+  display: grid;
+  gap: 8px;
+}
+
+.sort-group > h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-family: var(--display);
+  font-size: 1.02rem;
+  font-weight: 800;
+}
+
+.sort-group.inbox > h3 {
+  color: var(--accent-ink);
+}
+
+.sort-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sort-group input.new-project {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  border-style: dashed;
+  border-color: var(--violet);
+  font-family: var(--display);
+  font-weight: 800;
+}
+
+.sort-group ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sort-group li {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1.5px solid var(--line);
+  border-radius: 16px;
+  background: var(--field);
+}
+
+.sort-group.new li {
+  border-style: dashed;
+  border-color: var(--violet);
+}
+
+.sort-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.sort-foot .hint {
+  margin: 0;
+}
+
+select.sort-to {
+  width: auto;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+/* ---- Clarity: just what needs you this week ---- */
+
+.side-actions {
+  display: grid;
+  gap: 8px;
+}
+
+.view-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin: 4px 0 18px;
+}
+
+.view-head > div {
+  flex: 1 1 240px;
+}
+
+.view-title {
+  margin: 0 0 4px;
+  font-size: 1.6rem;
+}
+
+.view-head .hint {
+  margin: 0;
+}
+
+.inbox-nudge {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 0 14px;
+  border: 1.5px solid var(--accent);
+  border-radius: 999px;
+  background: none;
+  color: var(--accent-ink);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.inbox-nudge .list-mark {
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.empty-view {
+  padding: 40px 0;
+  color: var(--muted);
+  text-align: center;
+}
+
+.clarity-grid {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (min-width: 1100px) {
+  .clarity-grid {
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 18px;
+  }
+}
+
+.clarity-card {
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.clarity-card.inbox {
+  border: 1.5px solid var(--accent);
+}
+
+.clarity-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 4px 4px 6px;
+}
+
+.clarity-name {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  padding: 0 8px;
+  border: none;
+  border-radius: 12px;
+  background: none;
+  text-align: left;
+}
+
+.clarity-name h3 {
+  margin: 0;
+  font-size: 1.3rem;
+  overflow-wrap: anywhere;
+}
+
+.clarity-card ul.tasks {
+  border: none;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+/* The rest of the list, fading out under frosted glass: there, but not in the way. */
+.peek {
+  position: relative;
+  max-height: 104px;
+  overflow: hidden;
+}
+
+.peek ul.tasks {
+  pointer-events: none;
+  user-select: none;
+  mask-image: linear-gradient(to bottom, rgb(0 0 0 / 0.7), transparent 92%);
+  -webkit-mask-image: linear-gradient(to bottom, rgb(0 0 0 / 0.7), transparent 92%);
+}
+
+.peek-glass {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--surface) 0%, transparent),
+    color-mix(in srgb, var(--surface) 55%, transparent) 70%
+  );
+  backdrop-filter: blur(5px) saturate(1.2);
+  -webkit-backdrop-filter: blur(5px) saturate(1.2);
+  mask-image: linear-gradient(to bottom, transparent, #000 75%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 75%);
+  pointer-events: none;
+}
+
+.more-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  min-height: 36px;
+  padding: 0 16px;
+  transform: translateX(-50%);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.more-pill:hover {
+  color: var(--accent-ink);
+}
+
+/* Prioritise: Claude's picks for the week, in order. */
+.priority-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.priority-list > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 10px 6px 10px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 16px;
+  background: var(--field);
+}
+
+.rank {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: var(--violet-soft);
+  color: var(--violet);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.priority-body {
+  display: grid;
+  gap: 3px;
+}
+
+.priority-title {
+  font-family: var(--display);
+  font-weight: 800;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.priority-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.priority-body .hint {
+  margin: 0;
+}
+
+.priority-moves {
+  display: flex;
+  align-items: center;
+}
+
+.priority-moves .icon {
+  width: 36px;
+  min-width: 36px;
+  min-height: 36px;
+}
+
+.icon.flip svg {
+  transform: rotate(180deg);
+}
+
+.proposal .toggle {
+  margin: 0;
 }
 
 /* ---- Toast ---- */

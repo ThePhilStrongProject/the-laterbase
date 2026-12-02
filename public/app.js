@@ -45,6 +45,13 @@ const todayIso = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
+/** A YYYY-MM-DD date some days on from another. */
+const addDays = (iso, days) => {
+  const d = new Date(`${iso}T12:00:00`);
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
 const dayFormat = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 const timeFormat = new Intl.DateTimeFormat('en-GB', {
   weekday: 'short',
@@ -101,6 +108,7 @@ const ICON_PATHS = {
   history: html`<path d="M3 9a6 6 0 1 0 1.8-4.3M3 3v3h3" /><path d="M9 6v3.2l2 1.3" />`,
   settings: html`<path d="M3 5h7M13 5h2M3 13h2M8 13h7" /><circle cx="11.5" cy="5" r="1.6" /><circle cx="6.5" cy="13" r="1.6" />`,
   newTask: html`<path d="M3 4.5h8M3 8.5h8M3 12.5h4.5" /><path d="M13.5 10v6M10.5 13h6" />`,
+  clarity: html`<circle cx="9" cy="9" r="3" /><path d="M9 1.8v2M9 14.2v2M1.8 9h2M14.2 9h2M3.9 3.9l1.4 1.4M12.7 12.7l1.4 1.4M3.9 14.1l1.4-1.4M12.7 5.3l1.4-1.4" />`,
   claude: html`<path d="M9 1.5l1.9 5.6 5.6 1.9-5.6 1.9L9 16.5l-1.9-5.6L1.5 9l5.6-1.9z" />`,
   import: html`<path d="M9 2.5v9M5.5 8L9 11.5 12.5 8M3 13.5v1.5h12v-1.5" />`,
   lock: html`<rect x="3.5" y="8" width="11" height="7.5" rx="2" /><path d="M6 8V5.8a3 3 0 0 1 6 0V8" />`,
@@ -202,17 +210,20 @@ function Main({ onLogout }) {
   const [openTaskId, setOpenTaskId] = useState(null);
   const [openProjectId, setOpenProjectId] = useState(null);
   const [newTask, setNewTask] = useState(null);
+  const [sorting, setSorting] = useState(null);
+  const [prioritising, setPrioritising] = useState(null);
   const [ai, setAi] = useState(false);
   const [toast, setToast] = useState(null);
 
   // Whether Claude can help (a key is set): checked again whenever the board shows.
+  const onBoard = view === 'tasks' || view === 'clarity';
   useEffect(() => {
-    if (view !== 'tasks') return;
+    if (!onBoard) return;
     api('GET', '/api/settings').then(
       (r) => setAi(r.data.ai.available && r.data.ai.keySet),
       () => {},
     );
-  }, [view]);
+  }, [onBoard]);
 
   const load = useCallback(async () => {
     try {
@@ -230,8 +241,8 @@ function Main({ onLogout }) {
   }, [showFinished]);
 
   useEffect(() => {
-    if (view === 'tasks') load();
-  }, [load, view]);
+    if (onBoard) load();
+  }, [load, onBoard]);
 
   // Pick up changes made elsewhere (Claude, another device) when coming back to the app.
   useEffect(() => {
@@ -276,20 +287,53 @@ function Main({ onLogout }) {
     }
   }
   /** Opens the new-task form, with a project already chosen (null for the Inbox). */
-  const openNewTask = (projectId = null) => {
+  /** One sheet or panel at a time: closes the others. */
+  const closeSheets = () => {
     setOpenTaskId(null);
     setOpenProjectId(null);
+    setNewTask(null);
+    setSorting(null);
+    setPrioritising(null);
+  };
+  const openNewTask = (projectId = null) => {
+    closeSheets();
     setNewTask({ projectId, key: Date.now() });
   };
-  const ctx = { act, allProjects, openTaskId, setOpenTaskId: (id) => {
-    if (id !== null) setNewTask(null);
-    setOpenTaskId(id);
-  }, setOpenProjectId, collapsed, setCollapsed, openNewTask, ai };
+  /** Sort the Inbox with Claude, in its own sheet. */
+  const openSort = () => {
+    closeSheets();
+    setSorting(Date.now());
+  };
+  /** Work out the week's priorities with Claude. */
+  const openPrioritise = () => {
+    closeSheets();
+    setPrioritising(Date.now());
+  };
+  const ctx = {
+    act,
+    allProjects,
+    openTaskId,
+    setOpenTaskId: (id) => {
+      if (id !== null) closeSheets();
+      setOpenTaskId(id);
+    },
+    setOpenProjectId: (id) => {
+      if (id !== null) closeSheets();
+      setOpenProjectId(id);
+    },
+    collapsed,
+    setCollapsed,
+    openNewTask,
+    openSort,
+    openPrioritise,
+    ai,
+  };
 
   const active = board?.projects.filter((p) => p.status === 'active') ?? [];
   const deferred = board?.projects.filter((p) => p.status === 'deferred') ?? [];
   const archived = board?.projects.filter((p) => p.status === 'archived') ?? [];
-  const panelOpen = openTaskId !== null || openProjectId !== null || newTask !== null;
+  const panelOpen =
+    openTaskId !== null || openProjectId !== null || newTask !== null || sorting !== null || prioritising !== null;
 
   /** From the sidebar: show the board, unfold that list and scroll to it. */
   const jumpTo = (key) => {
@@ -314,11 +358,13 @@ function Main({ onLogout }) {
         <nav class="tabs" aria-label="Views">
           ${VIEWS.map(
             (v) => html`<button
-              class=${view === v.id ? 'tab on' : 'tab'}
+              class=${`tab ${v.minor ? 'minor' : ''} ${view === v.id ? 'on' : ''}`}
               aria-current=${view === v.id ? 'page' : undefined}
+              aria-label=${v.label}
+              title=${v.label}
               onClick=${() => setView(v.id)}
             >
-              ${v.label}
+              <${Icon} name=${v.icon} size=${16} /><span class="tab-label">${v.label}</span>
             </button>`,
           )}
         </nav>
@@ -329,6 +375,7 @@ function Main({ onLogout }) {
           setView('tasks');
           openNewTask(null);
         }}
+        onPrioritise=${ai ? openPrioritise : null}
         view=${view}
         setView=${setView}
         board=${board}
@@ -342,6 +389,11 @@ function Main({ onLogout }) {
           ? html`<${History} act=${act} />`
           : view === 'settings'
           ? html`<${SettingsPage} onLogout=${logout} onChanged=${load} />`
+          : view === 'clarity'
+          ? html`<main class="board clarity">
+              ${error && html`<p class="error" role="alert">${error} <button class="link" onClick=${load}>Retry</button></p>`}
+              ${!board ? !error && html`<p class="loading">Loading…</p>` : html`<${Clarity} board=${board} ctx=${ctx} onJump=${jumpTo} />`}
+            </main>`
           : html`
               <main class="board">
                 <${QuickAdd} projects=${active.concat(deferred)} act=${act} ai=${ai} onNewTask=${() => openNewTask(null)} />
@@ -401,20 +453,25 @@ function Main({ onLogout }) {
       ai=${ai}
       onClose=${() => setOpenProjectId(null)}
     />`}
+    ${sorting !== null && html`<${SortInbox} key=${sorting} ctx=${ctx} onClose=${() => setSorting(null)} />`}
+    ${prioritising !== null &&
+    html`<${PrioritiseSheet} key=${prioritising} ctx=${ctx} onClose=${() => setPrioritising(null)} />`}
     ${toast && html`<${Toast} toast=${toast} onUndo=${undo} onDone=${() => setToast(null)} />`}
   `;
 }
 
 const VIEWS = [
   { id: 'tasks', label: 'Tasks', icon: 'tasks' },
-  { id: 'history', label: 'History', icon: 'history' },
-  { id: 'settings', label: 'Settings', icon: 'settings' },
+  { id: 'clarity', label: 'Clarity', icon: 'clarity' },
+  // On narrow phones these two show as icons only, so all four tabs fit.
+  { id: 'history', label: 'History', icon: 'history', minor: true },
+  { id: 'settings', label: 'Settings', icon: 'settings', minor: true },
 ];
 
 const openCount = (tasks) => tasks.filter((t) => t.status === 'open').length;
 
 /** Wide screens only (CSS hides it otherwise): the views, every list with its open count, and the board toggle. */
-function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask }) {
+function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask, onPrioritise }) {
   const projects = board?.projects ?? [];
   const list = (key, name, tasks, kind) => html`<li>
     <button class=${`list-link ${kind}`} onClick=${() => onJump(key)}>
@@ -427,7 +484,11 @@ function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask }) 
   const deferred = projects.filter((p) => p.status === 'deferred');
   return html`<aside class="sidebar">
     <${Wordmark} />
-    <button class="primary new-task-side" onClick=${onNewTask}><${Icon} name="plus" />Add task</button>
+    <div class="side-actions">
+      <button class="primary new-task-side" onClick=${onNewTask}><${Icon} name="plus" />Add task</button>
+      ${onPrioritise &&
+      html`<button class="ai-button" onClick=${onPrioritise}><${Icon} name="claude" size=${14} />Prioritise the week</button>`}
+    </div>
     <nav class="side-nav" aria-label="Views">
       ${VIEWS.map(
         (v) => html`<button
@@ -735,7 +796,11 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
           <h2>${name}</h2>
           <span class="count">${count || ''}</span>
         </button>
-        ${inbox && count > 0 && html`<span class="section-note">To sort</span>`}
+        ${inbox &&
+        count > 0 &&
+        (ctx.ai
+          ? html`<button class="ai-button sort-chip" onClick=${ctx.openSort}><${Icon} name="claude" size=${12} />Sort</button>`
+          : html`<span class="section-note">To sort</span>`)}
         ${(inbox || project?.status !== 'archived') &&
         html`<button class="icon" aria-label=${`Add a task to ${name}`} onClick=${() => ctx.openNewTask(project?.id ?? null)}>
           <${Icon} name="plus" />
@@ -890,6 +955,48 @@ function AiBanner({ onUndo, children }) {
 }
 
 /** Sub-tasks still to be added: editable rows, each removable, plus "Add a sub-task". */
+/** Claude at work: what it's doing, with a gentle pulse. */
+const Thinking = ({ children }) => html`<p class="status thinking"><span class="pulse" aria-hidden="true"></span>${children}</p>`;
+
+/**
+ * Under a suggestion: tell Claude what to change, and it revises the
+ * suggestion as it stands (your own edits included). "Back" restores the one
+ * before. Nothing is changed on the list either way.
+ */
+function ChangeIt({ busy, onAsk, onBack }) {
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const submit = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      await onAsk(note.trim());
+      setNote('');
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+  return html`<form class="change-it" onSubmit=${submit}>
+    <label class="label" for="change-it">Not quite right? Tell Claude what to change</label>
+    <div class="change-row">
+      <input
+        id="change-it"
+        type="text"
+        maxlength="1000"
+        placeholder="e.g. Fewer steps, and leave the garden ones alone"
+        value=${note}
+        disabled=${busy}
+        onInput=${(e) => setNote(e.target.value)}
+      />
+      <button class="ai-button" disabled=${busy || !note.trim()}>
+        <${Icon} name="claude" size=${14} />${busy ? 'Claude is thinking…' : 'Change it'}
+      </button>
+    </div>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+    ${onBack && !busy && html`<button type="button" class="link" onClick=${onBack}>Back to the previous suggestion</button>`}
+  </form>`;
+}
+
 function SubtaskDrafts({ items, setItems, title = 'Sub-tasks to add' }) {
   const update = (i, value) => setItems(items.map((s, j) => (j === i ? { ...s, title: value } : s)));
   const add = () => {
@@ -1371,6 +1478,7 @@ function PlanFlow({ target, act, onDone, onCancel }) {
     done="Planned"
     onDone=${onDone}
     onDiscard=${onCancel}
+    context=${{ goal, answers: answers().filter((a) => a.answer.trim()) }}
     extraButton=${questions.length > 0 && html`<button onClick=${() => setStage('questions')}>Back to questions</button>`}
   />`;
 }
@@ -1389,8 +1497,10 @@ function toReview(data) {
  * and tasks to remove. Every change is labelled and can be edited or undone
  * here; tasks not shown stay as they are. Nothing changes until "Apply".
  */
-function ProposalReview({ review, setReview, target, act, done, onDone, onDiscard, extraButton }) {
+function ProposalReview({ review, setReview, target, act, done, onDone, onDiscard, extraButton, context }) {
   const [busy, setBusy] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [earlier, setEarlier] = useState([]);
   const edit = (fn) =>
     setReview((r) => {
       const next = structuredClone(r);
@@ -1429,16 +1539,37 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
       0,
     ) + review.removals.length;
 
+  const targetKey = target.kind === 'project' ? 'projectId' : 'taskId';
   const apply = async () => {
     setBusy(true);
-    const key = target.kind === 'project' ? 'projectId' : 'taskId';
-    const ok = await act('POST', '/api/ai/apply', { [key]: target.id, tasks, removals }, `${done} ${target.name}`);
+    const ok = await act('POST', '/api/ai/apply', { [targetKey]: target.id, tasks, removals }, `${done} ${target.name}`);
     setBusy(false);
     if (ok) onDone();
   };
 
   const removalLabel = (r) =>
     r.as === 'done' ? 'Mark done' : r.mergedIntoTitle ? `Merge into “${r.mergedIntoTitle}”` : 'Drop';
+
+  /** Claude revises the suggestion as it stands now, edits and all. */
+  const revise = async (note) => {
+    setRevising(true);
+    try {
+      const current = {
+        summary: review.summary,
+        tasks,
+        removals: review.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto ?? null, reason: r.reason ?? '' })),
+      };
+      const { data } = await api('POST', '/api/ai/revise', { [targetKey]: target.id, ...context, current, note, today: todayIso() });
+      setEarlier((e) => [...e, review]);
+      setReview(toReview(data));
+    } finally {
+      setRevising(false);
+    }
+  };
+  const back = () => {
+    setReview(earlier.at(-1));
+    setEarlier((e) => e.slice(0, -1));
+  };
 
   return html`<div class="stack proposal">
     <div class="ai-banner">
@@ -1540,12 +1671,477 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
         )}
       </ul>
     </div>`}
+    <${ChangeIt} busy=${revising} onAsk=${revise} onBack=${earlier.length > 0 ? back : null} />
     <div class="row">
-      <button class="primary" disabled=${busy || changes === 0} onClick=${apply}>
+      <button class="primary" disabled=${busy || revising || changes === 0} onClick=${apply}>
         ${busy ? 'Applying…' : `Apply ${changes} ${changes === 1 ? 'change' : 'changes'}`}
       </button>
       ${extraButton}
-      <button disabled=${busy} onClick=${onDiscard}>Discard</button>
+      <button disabled=${busy || revising} onClick=${onDiscard}>Discard</button>
+    </div>
+  </div>`;
+}
+
+// ---- Clarity: just what needs you this week -----------------------------------------
+
+/** How far ahead Clarity looks for due dates, and how many tasks it shows from the top of each list. */
+const CLARITY_DAYS = 7;
+const CLARITY_TOP = 3;
+
+/**
+ * Only what needs attention over the next week: the top of each active list
+ * (Prioritise puts the week's work there) and anything due within a week.
+ * The rest of each list fades out under glass, so it's clearly there without
+ * being in the way; "more" opens the list in Tasks.
+ */
+function Clarity({ board, ctx, onJump }) {
+  const horizon = addDays(todayIso(), CLARITY_DAYS);
+  const dueSoon = (t) => t.dueDate && t.dueDate <= horizon;
+  const lists = [
+    { key: 'inbox', name: 'Inbox', tasks: board.inbox, inbox: true },
+    ...board.projects.filter((p) => p.status === 'active').map((p) => ({ key: String(p.id), name: p.name, tasks: p.tasks })),
+  ].map((l) => {
+    const open = l.tasks.filter((t) => t.status === 'open');
+    // The Inbox is unsorted, so only what's due counts there.
+    const shown = open.filter((t, i) => dueSoon(t) || (!l.inbox && i < CLARITY_TOP));
+    return { ...l, shown, rest: open.filter((t) => !shown.includes(t)) };
+  });
+  const cards = lists.filter((l) => l.shown.length > 0);
+  const inbox = lists[0];
+  // In Clarity a task's steps stay folded away: open it to see them.
+  const row = (t, inboxCard) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: [] }} ctx=${ctx} inbox=${inboxCard} />`;
+
+  return html`
+    <div class="view-head">
+      <div>
+        <h2 class="view-title">Clarity</h2>
+        <p class="hint">
+          The top of each list, and anything due by ${dayFormat.format(new Date(`${horizon}T12:00:00`))}. Everything else
+          is still in Tasks.
+        </p>
+      </div>
+      ${ctx.ai &&
+      html`<button class="ai-button" onClick=${ctx.openPrioritise}><${Icon} name="claude" size=${14} />Prioritise</button>`}
+    </div>
+    ${inbox.rest.length > 0 &&
+    html`<button class="inbox-nudge" onClick=${() => onJump('inbox')}>
+      <span class="list-mark" aria-hidden="true"></span>${inbox.rest.length} in the Inbox to sort
+    </button>`}
+    ${cards.length === 0
+      ? html`<p class="empty-view">Nothing needs you this week.</p>`
+      : html`<div class="clarity-grid">
+          ${cards.map(
+            (l) => html`<section key=${l.key} class=${`clarity-card ${l.inbox ? 'inbox' : ''}`}>
+              <div class="clarity-head">
+                <button class="clarity-name" onClick=${() => onJump(l.key)}>
+                  <h3>${l.name}</h3>
+                </button>
+                <span class="count">${l.shown.length + l.rest.length}</span>
+                <button class="icon" aria-label=${`Add a task to ${l.name}`} onClick=${() => ctx.openNewTask(l.inbox ? null : Number(l.key))}>
+                  <${Icon} name="plus" />
+                </button>
+              </div>
+              <ul class="tasks">
+                ${l.shown.map((t) => row(t, l.inbox))}
+              </ul>
+              ${l.rest.length > 0 &&
+              html`<div class="peek">
+                <ul class="tasks" aria-hidden="true" inert>
+                  ${l.rest.slice(0, 2).map((t) => row(t, false))}
+                </ul>
+                <div class="peek-glass" aria-hidden="true"></div>
+                <button class="more-pill" onClick=${() => onJump(l.key)}>
+                  ${l.rest.length} more in ${l.name}
+                </button>
+              </div>`}
+            </section>`,
+          )}
+        </div>`}
+  `;
+}
+
+// ---- Prioritise the week with Claude ------------------------------------------------
+
+/**
+ * Prioritise with Claude: say what needs achieving over the next week or so,
+ * and Claude picks the tasks that matter most, in order, each with a reason.
+ * Reorder or drop any of them; "Put these first" moves them to the top of
+ * their lists (and their projects up, if ticked), as one change to undo.
+ */
+function PrioritiseSheet({ ctx, onClose }) {
+  const [goal, setGoal] = usePersistentState('laterbase.weekGoal', '');
+  const [stage, setStage] = useState('goal'); // goal → thinking → review
+  const [review, setReview] = useState(null);
+  const [error, setError] = useState('');
+
+  const ask = async (e) => {
+    e.preventDefault();
+    setStage('thinking');
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/prioritise', { goal, today: todayIso() });
+      setReview(toPriorities(data));
+      setStage('review');
+    } catch (err) {
+      setError(err.message);
+      setStage('goal');
+    }
+  };
+
+  return html`<${Sheet} title="Prioritise the week" onClose=${onClose}>
+    ${stage === 'thinking'
+      ? html`<${Thinking}>Claude is working out your week…</${Thinking}>`
+      : stage === 'review'
+      ? html`<${PriorityReview}
+          review=${review}
+          setReview=${setReview}
+          goal=${goal}
+          act=${ctx.act}
+          onBack=${() => setStage('goal')}
+          onDone=${onClose}
+        />`
+      : html`<form class="stack plan" onSubmit=${ask}>
+          <label class="label" for="week-goal">What needs achieving over the next week or so? (optional)</label>
+          <textarea
+            id="week-goal"
+            rows="3"
+            autofocus
+            placeholder="e.g. Meter demo on Friday; get the Batri parts ordered"
+            value=${goal}
+            onInput=${(e) => setGoal(e.target.value)}
+          ></textarea>
+          <p class="hint">
+            Claude picks what matters most, in order, from all your active lists. Those go to the top of their lists, so
+            they're what Clarity shows. You'll see it all first.
+          </p>
+          ${error && html`<p class="error" role="alert">${error}</p>`}
+          <div class="row">
+            <button class="ai-button"><${Icon} name="claude" size=${14} />Prioritise</button>
+            <button type="button" onClick=${onClose}>Cancel</button>
+          </div>
+        </form>`}
+  </${Sheet}>`;
+}
+
+const toPriorities = (data) => ({ summary: data.summary, focus: data.focus.map((f) => ({ ...f, key: nextKey() })) });
+
+function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [earlier, setEarlier] = useState([]);
+  const [reorderProjects, setReorderProjects] = useState(true);
+  const move = (i, by) =>
+    setReview((r) => {
+      const focus = [...r.focus];
+      const [item] = focus.splice(i, 1);
+      if (by !== 0) focus.splice(i + by, 0, item);
+      return { ...r, focus };
+    });
+
+  const apply = async () => {
+    setBusy(true);
+    const ok = await act(
+      'POST',
+      '/api/ai/prioritise/apply',
+      { focus: review.focus.map((f) => f.id), reorderProjects },
+      'Prioritised the week',
+    );
+    setBusy(false);
+    if (ok) onDone();
+  };
+  const revise = async (note) => {
+    setRevising(true);
+    try {
+      const current = { summary: review.summary, focus: review.focus.map((f) => ({ id: f.id, reason: f.reason })) };
+      const { data } = await api('POST', '/api/ai/prioritise', { goal, current, note, today: todayIso() });
+      setEarlier((e) => [...e, review]);
+      setReview(toPriorities(data));
+    } finally {
+      setRevising(false);
+    }
+  };
+  const back = () => {
+    setReview(earlier.at(-1));
+    setEarlier((e) => e.slice(0, -1));
+  };
+
+  return html`<div class="stack proposal">
+    <div class="ai-banner">
+      <span class="read-by claude"><${Icon} name="claude" size=${11} />Claude's suggestion</span>
+      <span class="hint">${review.summary}</span>
+    </div>
+    <p class="hint">
+      These go to the top of their lists, in this order. Everything else keeps its order. One Undo puts it all back.
+    </p>
+    <ol class="priority-list">
+      ${review.focus.map((f, i) => {
+        const due = f.dueDate ? dueLabel(f.dueDate) : null;
+        return html`<li key=${f.key}>
+          <span class="rank">${i + 1}</span>
+          <div class="priority-body">
+            <span class="priority-title">${f.title}</span>
+            <span class="priority-meta">
+              <span>${f.project ?? 'Inbox'}</span>
+              ${due && html`<span class=${`badge due ${due.tone}`}>${due.text}</span>`}
+            </span>
+            <span class="hint">${f.reason}</span>
+          </div>
+          <div class="priority-moves">
+            <button class="icon flip" aria-label=${`Move ${f.title} up`} disabled=${i === 0} onClick=${() => move(i, -1)}>
+              <${Icon} name="chevron" size=${16} />
+            </button>
+            <button
+              class="icon"
+              aria-label=${`Move ${f.title} down`}
+              disabled=${i === review.focus.length - 1}
+              onClick=${() => move(i, 1)}
+            >
+              <${Icon} name="chevron" size=${16} />
+            </button>
+            <button class="icon" aria-label=${`Leave ${f.title} out`} onClick=${() => move(i, 0)}>
+              <${Icon} name="close" size=${16} />
+            </button>
+          </div>
+        </li>`;
+      })}
+    </ol>
+    <label class="toggle">
+      <input type="checkbox" checked=${reorderProjects} onChange=${(e) => setReorderProjects(e.target.checked)} />
+      Move their projects up too
+    </label>
+    <${ChangeIt} busy=${revising} onAsk=${revise} onBack=${earlier.length > 0 ? back : null} />
+    <div class="row">
+      <button class="primary" disabled=${busy || revising || review.focus.length === 0} onClick=${apply}>
+        ${busy ? 'Applying…' : 'Put these first'}
+      </button>
+      <button disabled=${busy || revising} onClick=${onBack}>Back</button>
+      <button disabled=${busy || revising} onClick=${onDone}>Discard</button>
+    </div>
+  </div>`;
+}
+
+// ---- Sort the Inbox with Claude --------------------------------------------------
+
+/** Claude's sort of the Inbox, ready to edit: every row gets a key. */
+function toSortReview(data) {
+  return {
+    summary: data.summary,
+    tasks: data.tasks.map((t) => ({ ...t, key: nextKey() })),
+    removals: data.removals.map((r) => ({ ...r, key: nextKey() })),
+  };
+}
+
+/** Asks Claude where each Inbox task belongs, then shows its suggestion to check. */
+function SortInbox({ ctx, onClose }) {
+  const [review, setReview] = useState(null);
+  const [error, setError] = useState('');
+  const ask = async () => {
+    setError('');
+    setReview(null);
+    try {
+      const { data } = await api('POST', '/api/ai/sort', { today: todayIso() });
+      setReview(toSortReview(data));
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+  useEffect(() => {
+    ask();
+  }, []);
+  return html`<${Sheet} title="Sort the Inbox" onClose=${onClose}>
+    ${error
+      ? html`<p class="error" role="alert">${error}</p>
+          <div class="row">
+            <button class="ai-button" onClick=${ask}><${Icon} name="claude" size=${14} />Try again</button>
+            <button onClick=${onClose}>Close</button>
+          </div>`
+      : !review
+      ? html`<${Thinking}>Claude is sorting your Inbox…</${Thinking}>`
+      : html`<${SortReview}
+          review=${review}
+          setReview=${setReview}
+          projects=${ctx.allProjects.filter((p) => p.status !== 'archived')}
+          act=${ctx.act}
+          onDone=${onClose}
+        />`}
+  </${Sheet}>`;
+}
+
+/**
+ * Claude's sort of the Inbox, grouped by where each task would go: a project,
+ * a new project (its name editable), or staying in the Inbox. Change any
+ * task's place or title, keep anything it would remove. Nothing moves until
+ * "Apply", and one Undo takes it all back.
+ */
+function SortReview({ review, setReview, projects, act, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [earlier, setEarlier] = useState([]);
+  const edit = (fn) =>
+    setReview((r) => {
+      const next = structuredClone(r);
+      fn(next);
+      return next;
+    });
+
+  const where = (t) => (t.projectId !== null ? `p:${t.projectId}` : t.newProject !== null ? `n:${t.newProject}` : '');
+  const moveTo = (i, value) =>
+    edit((r) => {
+      r.tasks[i].projectId = value.startsWith('p:') ? Number(value.slice(2)) : null;
+      r.tasks[i].newProject = value.startsWith('n:') ? value.slice(2) : null;
+    });
+  const renameNew = (from, to) =>
+    edit((r) => {
+      for (const t of r.tasks) if (t.newProject === from) t.newProject = to;
+    });
+  const newNames = [...new Set(review.tasks.filter((t) => t.newProject !== null).map((t) => t.newProject))];
+  const rows = review.tasks.map((t, i) => ({ t, i }));
+  const groups = [
+    ...projects.map((p) => ({ kind: 'project', key: `p:${p.id}`, where: `p:${p.id}`, name: p.name, deferred: p.status === 'deferred' })),
+    ...newNames.map((name, n) => ({ kind: 'new', key: `new-${n}`, where: `n:${name}`, name })),
+    { kind: 'inbox', key: 'inbox', where: '', name: 'Staying in the Inbox' },
+  ]
+    .map((g) => ({ ...g, rows: rows.filter(({ t }) => where(t) === g.where) }))
+    .filter((g) => g.rows.length > 0);
+
+  const title = (t) => t.title.trim() || t.before.title;
+  const changed = (t) => t.projectId !== null || t.newProject !== null || title(t) !== t.before.title;
+  const changes = review.tasks.filter(changed).length + review.removals.length;
+  const blankName = newNames.some((n) => !n.trim());
+  const rowsToSend = () =>
+    review.tasks.map((t) => ({
+      id: t.id,
+      title: title(t),
+      projectId: t.projectId,
+      newProject: t.newProject === null ? null : t.newProject.trim(),
+    }));
+
+  const apply = async () => {
+    setBusy(true);
+    const removals = review.removals.map((r) => ({ id: r.id, as: r.as }));
+    const ok = await act('POST', '/api/ai/sort/apply', { tasks: rowsToSend(), removals }, 'Sorted the Inbox');
+    setBusy(false);
+    if (ok) onDone();
+  };
+
+  const revise = async (note) => {
+    setRevising(true);
+    try {
+      const current = {
+        summary: review.summary,
+        tasks: rowsToSend(),
+        removals: review.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto ?? null, reason: r.reason ?? '' })),
+      };
+      const { data } = await api('POST', '/api/ai/sort', { current, note, today: todayIso() });
+      setEarlier((e) => [...e, review]);
+      setReview(toSortReview(data));
+    } finally {
+      setRevising(false);
+    }
+  };
+  const back = () => {
+    setReview(earlier.at(-1));
+    setEarlier((e) => e.slice(0, -1));
+  };
+
+  const removalLabel = (r) =>
+    r.as === 'done'
+      ? 'Mark done'
+      : r.mergedIntoTitle
+      ? `Merge into “${r.mergedIntoTitle}”${r.mergedIntoProject ? ` in ${r.mergedIntoProject}` : ''}`
+      : 'Drop';
+
+  const destination = (t, i) => html`<select
+    class="sort-to"
+    aria-label=${`Where ${title(t)} goes`}
+    value=${where(t)}
+    onChange=${(e) => moveTo(i, e.target.value)}
+  >
+    <option value="">Inbox</option>
+    ${projects.map((p) => html`<option value=${`p:${p.id}`}>${p.name}</option>`)}
+    ${newNames.map((n) => html`<option value=${`n:${n}`}>${n.trim() || 'New project'} (new)</option>`)}
+  </select>`;
+
+  return html`<div class="stack proposal">
+    <div class="ai-banner">
+      <span class="read-by claude"><${Icon} name="claude" size=${11} />Claude's suggestion</span>
+      <span class="hint">${review.summary}</span>
+    </div>
+    <p class="hint">
+      Change where anything goes, or its title. Nothing moves until you apply it, and one Undo takes it all back.
+    </p>
+    <div class="sort-groups">
+      ${groups.map(
+        (g) => html`<section key=${g.key} class=${`sort-group ${g.kind}`}>
+          <h3>
+            ${g.kind === 'new'
+              ? html`<input
+                    type="text"
+                    class="new-project"
+                    aria-label="New project's name"
+                    placeholder="Name the new project"
+                    maxlength="200"
+                    value=${g.name}
+                    onInput=${(e) => renameNew(g.name, e.target.value)}
+                  />
+                  <span class="badge new">New project</span>`
+              : html`<span class="sort-name">${g.name}</span>${g.deferred && html`<span class="badge">Deferred</span>`}`}
+            <span class="count">${g.rows.length}</span>
+          </h3>
+          <ul>
+            ${g.rows.map(
+              ({ t, i }) => html`<li key=${t.key}>
+                <${TitleBox}
+                  value=${t.title}
+                  aria-label="Task"
+                  placeholder=${t.before.title}
+                  onValue=${(value) => edit((r) => (r.tasks[i].title = value))}
+                />
+                ${title(t) !== t.before.title && html`<p class="was">was “${t.before.title}”</p>`}
+                <div class="sort-foot">
+                  ${destination(t, i)}
+                  ${t.before.subtasks > 0 &&
+                  html`<span class="hint">${t.before.subtasks} ${t.before.subtasks === 1 ? 'step goes' : 'steps go'} with it</span>`}
+                </div>
+              </li>`,
+            )}
+          </ul>
+        </section>`,
+      )}
+    </div>
+    ${review.removals.length > 0 &&
+    html`<div class="removals">
+      <h3>To remove</h3>
+      <ul>
+        ${review.removals.map(
+          (r, i) => html`<li key=${r.key}>
+            <div class="removal-head">
+              <span class="removal-title">${r.before.title}</span>
+              <span class=${`badge ${r.as === 'done' ? 'done-badge' : 'drop'}`}>${removalLabel(r)}</span>
+            </div>
+            <p class="hint">${r.reason}</p>
+            <button
+              type="button"
+              class="link"
+              onClick=${() =>
+                edit((x) => {
+                  const [kept] = x.removals.splice(i, 1);
+                  x.tasks.push({ key: nextKey(), id: kept.id, title: kept.before.title, projectId: null, newProject: null, before: kept.before });
+                })}
+            >
+              Keep it
+            </button>
+          </li>`,
+        )}
+      </ul>
+    </div>`}
+    <${ChangeIt} busy=${revising} onAsk=${revise} onBack=${earlier.length > 0 ? back : null} />
+    ${blankName && html`<p class="hint">Give the new project a name to apply this.</p>`}
+    <div class="row">
+      <button class="primary" disabled=${busy || revising || changes === 0 || blankName} onClick=${apply}>
+        ${busy ? 'Applying…' : `Apply ${changes} ${changes === 1 ? 'change' : 'changes'}`}
+      </button>
+      <button disabled=${busy || revising} onClick=${onDone}>Discard</button>
     </div>
   </div>`;
 }
