@@ -8,7 +8,6 @@ import {
   escapeHtml,
   publicBaseUrl,
   requireSameOrigin,
-  secretMatches,
   type ProxyOptions,
 } from './http.ts';
 import { handleMcpRequest } from './mcp.ts';
@@ -20,8 +19,8 @@ export type OAuthRouteOptions = ProxyOptions & {
   auth: AuthStore;
   oauth: OAuthStore;
   throttle: LoginThrottle;
-  /** Digest of the static API token, which also works for /mcp (handy for Claude Code). */
-  apiTokenDigest: Buffer | null;
+  /** Checks an API token, which also works for /mcp (handy for Claude Code). */
+  checkApiToken: (token: string) => boolean;
   sessionCookie: string;
 };
 
@@ -258,7 +257,7 @@ export function mountOAuthAndMcp(app: Hono<any>, options: OAuthRouteOptions): vo
   app.all('/mcp', async (c) => {
     const header = c.req.header('authorization') ?? '';
     const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
-    let allowed = !!bearer && secretMatches(bearer, options.apiTokenDigest);
+    let allowed = !!bearer && options.checkApiToken(bearer);
     if (!allowed && bearer) {
       const grant = oauth.verifyAccessToken(bearer);
       allowed = !!grant && grant.resource.startsWith(base(c));

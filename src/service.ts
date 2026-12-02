@@ -269,6 +269,13 @@ export class TaskService {
    * Otherwise it goes to the Inbox.
    */
   quickAdd(text: string, actor: Actor): QuickAddResult {
+    const { title, project, unmatchedTags } = this.parseQuickAdd(text);
+    const task = this.createTask({ title, projectId: project?.id ?? null }, actor);
+    return { task, project, unmatchedTags };
+  }
+
+  /** What quickAdd would add, without adding it. */
+  parseQuickAdd(text: string): { title: string; project: Project | null; unmatchedTags: string[] } {
     const tagPattern = /(^|\s)#([\p{L}\p{N}_-]+)/gu;
     const tags = [...text.matchAll(tagPattern)];
     let project: Project | null = null;
@@ -282,9 +289,8 @@ export class TaskService {
     }
     const title = (matched ? text.replace(matched[0], ' ') : text).replace(/\s+/g, ' ').trim();
     if (!title) throw new LaterbaseError(400, 'The task needs some text besides the #tag');
-    const task = this.createTask({ title, projectId: project?.id ?? null }, actor);
     const unmatchedTags = tags.filter((t) => t !== matched).map((t) => t[2]!);
-    return { task, project, unmatchedTags };
+    return { title, project, unmatchedTags };
   }
 
   /**

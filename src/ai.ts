@@ -1,0 +1,542 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
+import { z } from 'zod';
+import type { ParsedList, ParsedTask } from './import/obsidian.ts';
+
+/**
+ * The app's own AI (optional: only with a Claude API key, saved in Settings or
+ * set as ANTHROPIC_API_KEY).
+ *
+ * The rule for everything here: AI only proposes. Its answer goes back to the
+ * person as an editable preview, and nothing reaches the list until they've
+ * checked it and confirmed. So these functions read and return; they never write.
+ */
+
+/** Reads a pasted list, in any format, into projects and tasks for the person to check. */
+export type ListReader = (text: string) => Promise<ParsedList>;
+
+/** A task Claude suggests from what was typed in the add-task bar. */
+export type SuggestedTask = {
+  title: string;
+  /** One of the project names it was given, or null for the Inbox. */
+  project: string | null;
+  dueDate: string | null;
+  notes: string | null;
+  subtasks: string[];
+};
+
+/** Reads what was typed in the add-task bar into one or more tasks for the person to check. */
+export type QuickAddReader = (text: string, context: { today: string; projects: string[] }) => Promise<SuggestedTask[]>;
+
+/** A task to tidy: an existing one, or a draft in the new-task form. */
+export type TaskToTidy = {
+  title: string;
+  notes: string;
+  dueDate: string | null;
+  project: string | null;
+  /** Sub-tasks it already has, so Claude doesn't suggest them again. */
+  subtasks: string[];
+};
+/** Claude's suggestion for one task: a clearer title, a description, and sub-tasks to add. */
+export type TaskTidy = { title: string; notes: string | null; subtasks: string[] };
+export type TaskTidier = (task: TaskToTidy, context: { today: string }) => Promise<TaskTidy>;
+
+/** A task in a scope Claude may restructure, with ids so its answer can refer back. */
+export type ScopeTask = {
+  id: number;
+  title: string;
+  notes: string;
+  dueDate: string | null;
+  subtasks: { id: number; title: string; notes: string }[];
+};
+
+/** What Claude is tidying or planning: a whole project, or one task and its sub-tasks. */
+export type Scope = {
+  kind: 'project' | 'task';
+  /** The project's name, or the task's title. */
+  name: string;
+  /** For a task: the project it's in, if any. */
+  project: string | null;
+  /** For a project: its open tasks. For a task: just that task, with its sub-tasks. */
+  tasks: ScopeTask[];
+  /** What the person said they want (Plan only; may be empty). */
+  goal: string;
+};
+
+/**
+ * Claude's proposed changes to a scope, for the person to check. `tasks` lists
+ * only what changes or is new: an `id` is an existing task (renamed, described,
+ * moved, split, or kept as a parent for new steps), null is a new one. Anything
+ * not listed stays exactly as it is. `notes: null` on an existing task leaves
+ * its notes alone. `removals` drops tasks (obsolete, or merged into another)
+ * or marks them done; their sub-tasks go with them.
+ */
+export type Proposal = {
+  summary: string;
+  tasks: { id: number | null; title: string; notes: string | null; subtasks: { id: number | null; title: string }[] }[];
+  removals: { id: number; as: 'dropped' | 'done'; mergedInto: number | null; reason: string }[];
+};
+
+/** Tidies a scope: rewords, regroups, merges, splits and removes where it's clearly right. */
+export type Tidier = (scope: Scope, context: { today: string }) => Promise<Proposal>;
+
+export type PlanQuestion = { question: string; choices: string[] };
+export type PlanAnswer = { question: string; answer: string };
+/** Plans what a scope is missing, and may rework what's there to fit. */
+export type Planner = {
+  questions(scope: Scope, context: { today: string }): Promise<PlanQuestion[]>;
+  plan(scope: Scope, answers: PlanAnswer[], context: { today: string }): Promise<Proposal>;
+};
+
+export class AiError extends Error {}
+
+/** What the app needs from its AI, given whichever key is current. */
+export type Ai = {
+  listReader(apiKey: string): ListReader;
+  quickAddReader(apiKey: string): QuickAddReader;
+  taskTidier(apiKey: string): TaskTidier;
+  tidier(apiKey: string): Tidier;
+  planner(apiKey: string): Planner;
+  /** Resolves if Claude accepts the key; throws AiError (with a reason to show) if not. */
+  checkKey(apiKey: string): Promise<void>;
+};
+
+export const DEFAULT_MODEL = 'claude-haiku-5-5';
+
+const Subtask = z.object({
+  title: z.string(),
+  done: z.boolean(),
+});
+
+const Task = z.object({
+  title: z.string(),
+  done: z.boolean(),
+  notedOn: z.string().nullable().describe('YYYY-MM-DD if the list dates this item, else null'),
+  subtasks: z.array(Subtask),
+});
+
+const Reading = z.object({
+  inbox: z.array(Task),
+  projects: z.array(
+    z.object({
+      name: z.string(),
+      deferred: z.boolean(),
+      tasks: z.array(Task),
+    }),
+  ),
+});
+
+const SYSTEM = `You read a to-do list that someone has pasted into their to-do app, and sort it into projects and tasks for them to check before anything is saved.
+
+The list can be in any shape: bullets, numbers, checkboxes, Markdown, a note to self, an email, a spreadsheet copied as text, or a mix.
+
+- Keep each task in the person's own words. Only drop list furniture: bullet characters, numbering, checkbox marks, Markdown emphasis.
+- A heading, label or group name with items under it is a project. Items that belong to no group go in the inbox.
+- Items nested under a task are its sub-tasks. There is one level of sub-tasks: put anything nested deeper in the same sub-task list.
+- Mark a task done when the list shows it finished: [x], ✓, ✔, ~~struck through~~, "(done)", "completed", and the like.
+- Mark a project deferred when the list puts the whole group aside ("someday", "later", "on hold", "defer").
+- If a date heads a group of loose items, set notedOn on each of them.
+- Leave out anything that isn't a task or a group name: blank lines, dividers, greetings, sign-offs.
+- Never invent, merge or split tasks. If you're unsure whether a line is a task, include it: the person will check.`;
+
+const clean = (s: string) => s.trim().slice(0, 500);
+const isoDate = (s: string | null) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null);
+
+function toParsedList(reading: z.infer<typeof Reading>): ParsedList {
+  const task = (t: z.infer<typeof Task>): ParsedTask => ({
+    title: clean(t.title),
+    done: t.done,
+    notedOn: isoDate(t.notedOn),
+    subtasks: t.subtasks
+      .map((s) => ({ title: clean(s.title), done: s.done, notedOn: null, subtasks: [] }))
+      .filter((s) => s.title),
+  });
+  const tasks = (ts: z.infer<typeof Task>[]) => ts.map(task).filter((t) => t.title);
+  return {
+    inbox: tasks(reading.inbox),
+    projects: reading.projects
+      .map((p) => ({ name: clean(p.name).slice(0, 200), deferred: p.deferred, tasks: tasks(p.tasks) }))
+      .filter((p) => p.name),
+  };
+}
+
+/** Makes the call, turning API failures into an AiError with a reason to show. */
+async function callClaude<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    if (err instanceof Anthropic.AuthenticationError) throw new AiError('the API key was refused');
+    if (err instanceof Anthropic.RateLimitError) throw new AiError('Claude is busy right now');
+    if (err instanceof Anthropic.APIConnectionError) throw new AiError('the server couldn’t reach Claude');
+    if (err instanceof Anthropic.APIError) {
+      console.error(`Claude API error ${err.status}: ${err.message}`);
+      // A 400 carries Claude's own reason (such as an account out of credit): pass it on.
+      const reason = apiMessage(err);
+      throw new AiError(reason && err.status === 400 ? `Claude said: “${reason}”` : `Claude returned an error (${err.status})`);
+    }
+    throw err;
+  }
+}
+
+/** The human-readable message in an API error's body, if it has one. */
+function apiMessage(err: InstanceType<typeof Anthropic.APIError>): string | null {
+  const body = err.error as { error?: { message?: unknown } } | undefined;
+  const message = body?.error?.message;
+  return typeof message === 'string' ? message.trim().replace(/\.$/, '') : null;
+}
+
+/** The parsed answer, or an AiError if Claude declined or the answer didn't fit the shape. */
+function answer<T>(response: { stop_reason: string | null; parsed_output: T | null }): T {
+  if (response.stop_reason === 'refusal') throw new AiError('Claude declined to read it');
+  if (response.stop_reason === 'max_tokens') throw new AiError('the answer was too long');
+  if (!response.parsed_output) throw new AiError('Claude’s answer couldn’t be read');
+  return response.parsed_output;
+}
+
+const Suggestion = z.object({
+  tasks: z.array(
+    z.object({
+      title: z.string(),
+      project: z.string().nullable().describe('Exactly one of the given project names, or null for the Inbox'),
+      dueDate: z.string().nullable().describe('YYYY-MM-DD, or null'),
+      notes: z.string().nullable(),
+      subtasks: z.array(z.string()),
+    }),
+  ),
+});
+
+const QUICK_ADD_SYSTEM = `Someone has typed into the quick-add box of their to-do app. Turn it into tasks for them to check before anything is saved.
+
+- Usually it's one task. Make several only when they clearly list separate things to do ("milk, bin bags and call the plumber").
+- Title: a short action in their words. Drop filler like "remind me to", "I need to", "don't forget"; start with a capital letter. Don't add detail they didn't give.
+- Project: one of the project names you're given, only if they name it (a #tag names a project; ignore case and punctuation) or it's plainly where the task belongs. Otherwise null, which puts it in their Inbox. Never make up a project.
+- Due date: only if they give a day or deadline. Work it out from today's date; "by Friday" means the coming Friday. Otherwise null.
+- Notes: details that aren't the action itself (a phone number, which one, why). Otherwise null.
+- Sub-tasks: only if they spell out steps of one task. Otherwise empty.`;
+
+/** How every tidy-up reads: short, plain and in the person's own terms. */
+const STYLE = `Write for someone glancing at their to-do list on a phone. Be concise and plain.
+- Titles: a short action, about 8 words at most, in their words and names. Start with a verb where it reads naturally. Never put due dates, ids or statuses in a title: the app shows those separately.
+- Descriptions: one or two short sentences, only when they add something the title doesn't (what "done" looks like, a key detail). Otherwise null. Never restate the title.
+- Sub-tasks: concrete next steps of a few words each, usually 2 to 5, only where the work really has steps. No padding, no "review" or "plan" steps for the sake of it.
+- Plain text in British English: no Markdown, bullets, emoji or headings.
+- Don't invent facts (names, prices, dates, suppliers, part numbers). If something's unknown, a step can be finding it out.
+- If something is already clear and small, leave it as it is.`;
+
+const TASK_TIDY_SYSTEM = `You tidy one task in someone's to-do app and flesh it out if it's vague, for them to check before anything is saved.
+
+Return a clearer title (or the same one if it's fine), a description (or null), and sub-tasks to add. Don't repeat sub-tasks it already has. If the existing notes say something useful, keep it in the description in fewer words.
+
+${STYLE}`;
+
+/** What Claude may do to existing tasks, for both Tidy and Plan. */
+const CHANGES = `How to answer:
+- tasks: only what changes or is new. Refer to an existing task by its id; use null for a new one. Anything you don't list stays exactly as it is, so leave out what's fine.
+- An existing task listed with new or moved sub-tasks keeps its other sub-tasks; you don't need to list those.
+- For an existing task, notes null means "leave its notes as they are". Only set notes to improve or add to them.
+- removals: tasks to take off the list, each with a short reason. "dropped" for obsolete tasks or duplicates; "done" only if its notes or sub-tasks show it's finished. A removed task's sub-tasks go with it.
+
+What you may do, only where it clearly helps:
+- Rename, or add a short description.
+- Merge duplicates or near-duplicates: keep one (fold anything useful from the others into its title or description), and remove the others as "dropped" with mergedInto set to the id you kept.
+- Split a task that's really several pieces of work: keep its id on one part and add the rest as new tasks.
+- Move a task under another as a sub-task when it's really a step of it, or lift a sub-task out into its own task.
+- Remove a task that's clearly obsolete or already done.
+
+Rules:
+- One level of sub-tasks: sub-tasks have none of their own, and a task that keeps sub-tasks can't become a sub-task.
+- Use each existing id at most once across tasks, sub-tasks and removals.
+- Be conservative with removals and merges: when in doubt, keep it. Never remove something just to shorten the list.
+- Never change what a task means. Renaming is only to make the same task clearer. If a task seems to conflict with their goal, leave it as it is and mention it in the summary.
+- summary: one short sentence on what changes, e.g. "Merged two ordering tasks, split the board work in two and dropped an old reminder." If little needs changing, say so.`;
+
+const TIDY_SYSTEM = `You tidy part of someone's to-do app (a whole project, or one task and its sub-tasks), for them to check before anything changes. Lists are often old and messy: vague one-liners, duplicates, steps that belong under a bigger task, things that are long done.
+
+Make what's there clearer and better organised. Only add new tasks for small, obvious gaps.
+
+${CHANGES}
+
+${STYLE}`;
+
+const PLAN_QUESTIONS_SYSTEM = `Someone wants you to plan work in their to-do app: what a project still needs, or the steps for one task. Before planning, decide whether a few questions would make the plan noticeably better: scope, what "done" means, deadlines, what's already done, constraints.
+
+- Ask at most 3 questions, each one short plain sentence.
+- Where it helps, give 2 to 4 short likely answers as choices; otherwise no choices.
+- Don't ask what the existing tasks, notes or their goal already answer.
+- If it's clear enough to plan well, ask nothing (return no questions). Small, obvious things need no questions.`;
+
+const PLAN_SYSTEM = `You plan work in someone's to-do app (a whole project, or one task), for them to check and edit before anything changes.
+
+Mainly add what's missing:
+- For a project: new top-level tasks, each a clear piece of work, with 0 to 5 sub-tasks as its steps. Usually 3 to 8; fewer if that's all it needs.
+- For a task: list the task itself (its id) with its new steps as sub-tasks. Usually 2 to 6 steps.
+- Put new work in the order it would be done. Use their goal and answers; don't contradict them.
+- Where the plan makes existing tasks redundant, overlapping or wrongly shaped, rework them too (merge, split, move or remove), so the result fits together.
+
+${CHANGES}
+
+${STYLE}`;
+
+const QuestionsShape = z.object({
+  questions: z.array(z.object({ question: z.string(), choices: z.array(z.string()) })),
+});
+
+const ProposalShape = z.object({
+  summary: z.string(),
+  tasks: z.array(
+    z.object({
+      id: z.number().int().nullable(),
+      title: z.string(),
+      notes: z.string().nullable(),
+      subtasks: z.array(z.object({ id: z.number().int().nullable(), title: z.string() })),
+    }),
+  ),
+  removals: z.array(
+    z.object({
+      id: z.number().int(),
+      as: z.enum(['dropped', 'done']),
+      mergedInto: z.number().int().nullable(),
+      reason: z.string(),
+    }),
+  ),
+});
+
+const cleanNotes = (s: string | null) => (s?.trim() ? s.trim().slice(0, 10_000) : null);
+const oneLine = (s: string) => s.trim().replace(/\s+/g, ' ');
+
+/** The scope as Claude reads it: ids in square brackets, notes and due dates alongside. */
+function describeScope(scope: Scope, today: string): string {
+  const task = (t: ScopeTask) =>
+    [
+      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}`,
+      t.notes.trim() ? `    notes: ${oneLine(t.notes)}` : null,
+      ...t.subtasks.map((s) => `    - [${s.id}] ${s.title}${s.notes.trim() ? ` (notes: ${oneLine(s.notes)})` : ''}`),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  return [
+    `Today is ${today}.`,
+    scope.kind === 'project'
+      ? `Project: ${scope.name}\n\nOpen tasks:\n${scope.tasks.map(task).join('\n') || '(none yet)'}`
+      : `One task${scope.project ? ` in the project "${scope.project}"` : ' in their Inbox'}, with its open sub-tasks:\n${scope.tasks.map(task).join('\n')}`,
+    scope.goal.trim() ? `What they want: ${scope.goal.trim()}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/** Asks for a proposal, streaming (it can be long), and tidies Claude's wording. */
+async function propose(client: Anthropic, model: string, system: string, content: string): Promise<Proposal> {
+  const response = await callClaude(() =>
+    client.messages
+      .stream({
+        model,
+        max_tokens: 32000,
+        output_config: { effort: 'medium', format: zodOutputFormat(ProposalShape) },
+        system,
+        messages: [{ role: 'user', content }],
+      })
+      .finalMessage(),
+  );
+  if (response.stop_reason === 'refusal') throw new AiError('Claude declined to read it');
+  if (response.stop_reason === 'max_tokens') throw new AiError('it’s too big to do in one go');
+  const text = response.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('');
+  let parsed: z.infer<typeof ProposalShape>;
+  try {
+    parsed = ProposalShape.parse(JSON.parse(text));
+  } catch {
+    throw new AiError('Claude’s answer couldn’t be read');
+  }
+  return {
+    summary: clean(parsed.summary),
+    tasks: parsed.tasks
+      .map((t) => ({
+        id: t.id,
+        title: clean(t.title),
+        notes: cleanNotes(t.notes),
+        subtasks: t.subtasks.map((s) => ({ id: s.id, title: clean(s.title) })).filter((s) => s.title),
+      }))
+      .filter((t) => t.title),
+    removals: parsed.removals.map((r) => ({ id: r.id, as: r.as, mergedInto: r.mergedInto, reason: clean(r.reason) })),
+  };
+}
+
+const TaskTidyShape = z.object({
+  title: z.string(),
+  notes: z.string().nullable(),
+  subtasks: z.array(z.string()),
+});
+
+/** A TaskTidier that asks Claude: for a draft in the new-task form. */
+export function claudeTaskTidier(options: { apiKey?: string; model?: string } = {}): TaskTidier {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 45_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return async (task, { today }) => {
+    const lines = [
+      `Today is ${today}.`,
+      `Task: ${task.title}`,
+      task.project ? `Project: ${task.project}` : 'In their Inbox (no project yet).',
+      task.dueDate ? `Due: ${task.dueDate}` : null,
+      task.notes.trim() ? `Notes:\n${task.notes.trim()}` : null,
+      task.subtasks.length ? `Sub-tasks it already has:\n${task.subtasks.map((t) => `- ${t}`).join('\n')}` : null,
+    ].filter(Boolean);
+    const response = await callClaude(() =>
+      client.messages.parse({
+        model,
+        max_tokens: 4000,
+        output_config: { effort: 'medium', format: zodOutputFormat(TaskTidyShape) },
+        system: TASK_TIDY_SYSTEM,
+        messages: [{ role: 'user', content: lines.join('\n') }],
+      }),
+    );
+    const out = answer(response);
+    const have = new Set(task.subtasks.map((t) => t.toLowerCase()));
+    return {
+      title: clean(out.title) || task.title,
+      notes: cleanNotes(out.notes),
+      subtasks: out.subtasks.map(clean).filter((t) => t && !have.has(t.toLowerCase())).slice(0, 20),
+    };
+  };
+}
+
+/** A Tidier that asks Claude. Its ids are checked by the caller. */
+export function claudeTidier(options: { apiKey?: string; model?: string } = {}): Tidier {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 120_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return (scope, { today }) => propose(client, model, TIDY_SYSTEM, describeScope(scope, today));
+}
+
+/** A Planner that asks Claude. */
+export function claudePlanner(options: { apiKey?: string; model?: string } = {}): Planner {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 120_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return {
+    async questions(scope, { today }) {
+      const response = await callClaude(() =>
+        client.messages.parse({
+          model,
+          max_tokens: 4000,
+          output_config: { effort: 'low', format: zodOutputFormat(QuestionsShape) },
+          system: PLAN_QUESTIONS_SYSTEM,
+          messages: [{ role: 'user', content: describeScope(scope, today) }],
+        }),
+      );
+      return answer(response)
+        .questions.map((q) => ({
+          question: clean(q.question),
+          choices: q.choices.map(clean).filter(Boolean).slice(0, 4),
+        }))
+        .filter((q) => q.question)
+        .slice(0, 3);
+    },
+    plan(scope, answers, { today }) {
+      const answered = answers.filter((a) => a.answer.trim());
+      const content = [
+        describeScope(scope, today),
+        answered.length ? `Their answers:\n${answered.map((a) => `- ${a.question} ${a.answer.trim()}`).join('\n')}` : null,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      return propose(client, model, PLAN_SYSTEM, content);
+    },
+  };
+}
+
+/** A ListReader that asks Claude. The model defaults to Claude Haiku 5.5 (see DESIGN.md). */
+export function claudeListReader(options: { apiKey?: string; model?: string } = {}): ListReader {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 90_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+
+  return async (text) => {
+    const response = await callClaude(() =>
+      client.messages.parse({
+        model,
+        max_tokens: 16000,
+        output_config: { effort: 'low', format: zodOutputFormat(Reading) },
+        system: SYSTEM,
+        messages: [{ role: 'user', content: `<list>\n${text}\n</list>` }],
+      }),
+    );
+    if (response.stop_reason === 'max_tokens') throw new AiError('the list is too long to read in one go');
+    return toParsedList(answer(response));
+  };
+}
+
+/** A QuickAddReader that asks Claude. */
+export function claudeQuickAddReader(options: { apiKey?: string; model?: string } = {}): QuickAddReader {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 30_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return async (text, { today, projects }) => {
+    const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+    const context = [
+      `Today is ${weekday} ${today}.`,
+      projects.length ? `Their projects:\n${projects.map((p) => `- ${p}`).join('\n')}` : 'They have no projects yet.',
+      `What they typed:\n<typed>\n${text}\n</typed>`,
+    ].join('\n\n');
+    const response = await callClaude(() =>
+      client.messages.parse({
+        model,
+        max_tokens: 4000,
+        output_config: { effort: 'low', format: zodOutputFormat(Suggestion) },
+        system: QUICK_ADD_SYSTEM,
+        messages: [{ role: 'user', content: context }],
+      }),
+    );
+    return answer(response)
+      .tasks.map((t) => ({
+        title: clean(t.title),
+        project: t.project && projects.includes(t.project) ? t.project : null,
+        dueDate: isoDate(t.dueDate),
+        notes: t.notes?.trim() ? t.notes.trim().slice(0, 10_000) : null,
+        subtasks: t.subtasks.map(clean).filter(Boolean),
+      }))
+      .filter((t) => t.title);
+  };
+}
+
+/** Claude, with a client per key (the key can change in Settings while the server runs). */
+export function claudeAi(options: { model?: string } = {}): Ai {
+  const model = options.model ?? DEFAULT_MODEL;
+  let cached: {
+    key: string;
+    list: ListReader;
+    quick: QuickAddReader;
+    task: TaskTidier;
+    tidier: Tidier;
+    planner: Planner;
+  } | null = null;
+  const forKey = (apiKey: string) => {
+    if (cached?.key !== apiKey) {
+      cached = {
+        key: apiKey,
+        list: claudeListReader({ apiKey, model }),
+        quick: claudeQuickAddReader({ apiKey, model }),
+        task: claudeTaskTidier({ apiKey, model }),
+        tidier: claudeTidier({ apiKey, model }),
+        planner: claudePlanner({ apiKey, model }),
+      };
+    }
+    return cached;
+  };
+  return {
+    listReader: (apiKey) => forKey(apiKey).list,
+    quickAddReader: (apiKey) => forKey(apiKey).quick,
+    taskTidier: (apiKey) => forKey(apiKey).task,
+    tidier: (apiKey) => forKey(apiKey).tidier,
+    planner: (apiKey) => forKey(apiKey).planner,
+    async checkKey(apiKey) {
+      // Looking up the model is free, and needs a key that works.
+      const client = new Anthropic({ apiKey, timeout: 15_000, maxRetries: 0 });
+      try {
+        await client.models.retrieve(model);
+      } catch (err) {
+        if (err instanceof Anthropic.AuthenticationError) throw new AiError('Claude didn’t accept that key. Check you copied all of it.');
+        if (err instanceof Anthropic.PermissionDeniedError) throw new AiError('That key isn’t allowed to use Claude. Check its workspace in the Claude Console.');
+        if (err instanceof Anthropic.NotFoundError) throw new AiError(`That key works, but can’t use ${model}.`);
+        if (err instanceof Anthropic.APIConnectionError) throw new AiError('The server couldn’t reach Claude to check the key. Try again in a moment.');
+        if (err instanceof Anthropic.APIError) throw new AiError(`Claude couldn’t check the key right now (error ${err.status}). Try again in a moment.`);
+        throw err;
+      }
+    },
+  };
+}

@@ -102,8 +102,8 @@ export const QuickAddInput = z.strictObject({
 
 /** An error the API turns into an HTTP response with this status. */
 export class LaterbaseError extends Error {
-  readonly status: 400 | 401 | 403 | 404 | 409 | 429;
-  constructor(status: 400 | 401 | 403 | 404 | 409 | 429, message: string) {
+  readonly status: 400 | 401 | 403 | 404 | 409 | 429 | 502;
+  constructor(status: 400 | 401 | 403 | 404 | 409 | 429 | 502, message: string) {
     super(message);
     this.status = status;
   }

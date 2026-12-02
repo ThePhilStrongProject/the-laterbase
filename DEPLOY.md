@@ -8,9 +8,9 @@ itself, and your tasks live in one file, `/opt/laterbase/data/laterbase.db`.
 It needs its own subdomain rather than a path such as `pstrong.co.uk/laterbase`:
 the app and Claude's connector both expect to sit at the root of a domain.
 
-The code comes from your GitHub repository; your tasks, password and settings
-never go into it (`data/` and `.env` are in `.gitignore`), so they are copied
-to the server separately.
+The code comes from your GitHub repository. Your tasks, password and settings
+never go into it (`data/` is in `.gitignore`): you set them up in the browser
+once it's running.
 
 Commands marked **laptop** run in this project folder on your own machine;
 everything else runs on the VPS. Replace `you@pstrong.co.uk` with how you SSH
@@ -20,7 +20,7 @@ in, and `YOUR-GITHUB-NAME` with your GitHub username.
 
 At your DNS provider, add an `A` record for `laterbase` pointing at the VPS's
 IPv4 address (and an `AAAA` record for its IPv6 address, if it has one). Check
-it has spread before step 10, because Caddy needs it to get the certificate:
+it has spread before step 7, because Caddy needs it to get the certificate:
 
 ```bash
 dig +short laterbase.pstrong.co.uk
@@ -94,74 +94,17 @@ The first time, SSH asks whether to trust github.com: compare the fingerprint
 with the ones listed on GitHub's "GitHub's SSH key fingerprints" page before
 typing `yes`.
 
-## 6. Settings
+## 6. Start it
 
 ```bash
-cd /opt/laterbase
+cd /opt/laterbase && mkdir -p data && sudo chown 1000:1000 data && docker compose up -d --build
 ```
 
-```bash
-printf 'LATERBASE_PUBLIC_URL=https://laterbase.pstrong.co.uk\nLATERBASE_API_TOKEN=\n' > .env && chmod 600 .env
-```
+The `chown` hands the `data` folder (your tasks) to the container's user. After
+a few seconds `docker compose ps` should say `healthy`. It restarts by itself if
+it crashes or the server reboots.
 
-`LATERBASE_PUBLIC_URL` must be exactly the address you'll open, with no
-trailing slash. Leave `LATERBASE_API_TOKEN` empty unless you want scripts to
-call the API; to set one, make it with `openssl rand -hex 32` and keep it in
-your password manager. The other settings (port, database path, proxy) are
-fixed in `compose.yaml`.
-
-## 7. Your existing list
-
-```bash
-mkdir -p /opt/laterbase/data
-```
-
-**Laptop** — copy the database the Obsidian import already made (stop any
-local server using it first):
-
-```bash
-scp data/laterbase.db you@pstrong.co.uk:/opt/laterbase/data/
-```
-
-Then hand the folder to the container's user (uid 1000):
-
-```bash
-sudo chown -R 1000:1000 /opt/laterbase/data
-```
-
-To start empty instead, skip the `scp` and just run the `chown`. To import
-from the Markdown file on the server instead, copy `obsidian-list.md` into
-`data/`, start the container (step 8), then run
-`docker compose exec laterbase node src/cli/import-obsidian.ts /data/obsidian-list.md`.
-
-## 8. Build and start it
-
-```bash
-cd /opt/laterbase && docker compose up -d --build
-```
-
-After a few seconds it should say `healthy`:
-
-```bash
-docker compose ps
-```
-
-```bash
-curl -s http://127.0.0.1:8787/api/health
-```
-
-It restarts by itself if it crashes or the server reboots.
-
-## 9. Set your password
-
-```bash
-docker compose exec laterbase node src/cli/set-password.ts
-```
-
-At least 10 characters. Running it again later changes the password and signs
-every device and connected app out.
-
-## 10. Add it to Caddy
+## 7. Add it to Caddy
 
 Add this to your Caddyfile (usually `/etc/caddy/Caddyfile`), next to the
 website's block:
@@ -198,39 +141,34 @@ networks:
 `docker compose up -d`, and use `reverse_proxy laterbase:8787` in the
 Caddyfile.
 
-## 11. Check it from outside
+## 8. Finish in your browser
 
-- Open https://laterbase.pstrong.co.uk and sign in. Your tasks should be there.
-- On your phone, open the same address and use "Add to Home Screen".
-- This should name `https://laterbase.pstrong.co.uk/mcp`; if it says `http://`
-  or another address, recheck step 6:
+Open https://laterbase.pstrong.co.uk. The setup screens walk you through:
 
-```bash
-curl -s https://laterbase.pstrong.co.uk/.well-known/oauth-protected-resource
-```
+1. **The setup code**, which proves it's you and not someone who found the new
+   address first. Show it with:
 
-## 12. Connect Claude
+   ```bash
+   cd /opt/laterbase && docker compose logs laterbase
+   ```
 
-**Claude app / claude.ai**: Settings → Connectors → Add custom connector.
-Name it "Laterbase" and use the URL `https://laterbase.pstrong.co.uk/mcp`.
-Click Connect; a Laterbase page asks you to allow it (sign in there if asked).
-Connectors added on claude.ai also work in the phone app. Turn it on for a
-chat from the tools menu, then try "What's on my laterbase?" or the
-`weekly_review` prompt.
+   A new code is made each time the container restarts; use the newest.
+2. **Your password.** Let your browser or password manager save it.
+3. **The address**: check it says `https://laterbase.pstrong.co.uk`.
+4. **Your list**: paste your Obsidian list in, preview it, import it (or skip).
+5. **Claude**: it shows the address to give Claude and the exact steps for the
+   Claude app and Claude Code, and ticks over to "connected" when Claude is in.
 
-**Claude Code**:
+Then, on your phone, open the same address and use "Add to Home Screen".
 
-```bash
-claude mcp add --transport http laterbase https://laterbase.pstrong.co.uk/mcp
-```
+Everything from setup can be changed later on the **Settings** tab: connecting
+Claude and disconnecting apps, importing another list, your password, the
+address, API tokens for scripts, and downloading a backup.
 
-then run `/mcp` inside Claude Code to sign in.
+## 9. Nightly backups
 
-Connected apps are listed at the bottom of the History tab, with Disconnect.
-
-## 13. Backups
-
-A copy every night at 3am, keeping the newest 30, in `data/backups/`:
+Settings → Backup downloads a copy whenever you like. To also keep one every
+night at 3am on the server (the newest 30, in `data/backups/`):
 
 ```bash
 crontab -e
@@ -243,7 +181,7 @@ and add:
 ```
 
 A backup on the same server won't survive losing the server, so now and then
-pull them to your laptop (**laptop**):
+download one from Settings, or pull them all to your laptop (**laptop**):
 
 ```bash
 rsync -av you@pstrong.co.uk:/opt/laterbase/data/backups/ ~/laterbase-backups/
@@ -278,6 +216,32 @@ your data and settings are untouched):
 cd /opt/laterbase && git pull --ff-only && docker compose up -d --build && docker image prune -f
 ```
 
+## Optional: fixed settings
+
+You don't need a settings file: everything is set in the browser. If you'd
+rather fix the address or a script token on the server, put them in
+`/opt/laterbase/.env` (ignored by git) and run `docker compose up -d`:
+
+```
+LATERBASE_PUBLIC_URL=https://laterbase.pstrong.co.uk
+LATERBASE_API_TOKEN=a-long-random-string
+```
+
+To let Claude read pasted lists in any format, the easiest way is Settings →
+AI help in the web app: paste a Claude API key from
+platform.claude.com/settings/keys, and it's checked with Claude before it's
+saved. It's stored in the database on your server and left out of downloaded
+backups, so after restoring one of those, paste it again (the nightly copies
+kept on the server include it). If you'd rather keep it in `.env`, this wins
+over Settings:
+
+```
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+It uses Claude Haiku 5.5 by default (`LATERBASE_AI_MODEL` changes it). What
+Claude reads is always shown to you to check before anything is added.
+
 ## When something's wrong
 
 | Symptom | Look at |
@@ -285,9 +249,10 @@ cd /opt/laterbase && git pull --ff-only && docker compose up -d --build && docke
 | Caddy shows a 502 error | `docker compose ps` and `docker compose logs --tail 50`: the container isn't running |
 | Container keeps restarting with "permission denied" or "unable to open database" | `sudo chown -R 1000:1000 /opt/laterbase/data` |
 | Caddy can't get a certificate | The DNS record from step 1; `journalctl -u caddy --since "10 min ago"` |
-| Claude's connector won't connect | The check in step 11; `LATERBASE_PUBLIC_URL` in `.env` (then `docker compose up -d`) |
-| "Too many attempts" when signing in | Wait 15 minutes; it allows 10 wrong passwords per 15 minutes per address |
-| Forgotten password | Step 9 again |
+| The setup code doesn't work | Use the newest one in `docker compose logs laterbase`; `docker compose restart` makes a fresh one |
+| Claude's connector won't connect | Settings → Web address should be the https:// address; Claude can't reach `http://` or `localhost` |
+| "Too many attempts" | Wait 15 minutes; it allows 10 wrong tries per 15 minutes per address |
+| Forgotten password | `docker compose exec laterbase node src/cli/set-password.ts` (the sign-in page shows this too) |
 
 Logs as they happen:
 

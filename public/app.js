@@ -75,6 +75,49 @@ function usePersistentState(key, initial) {
   return [value, setValue];
 }
 
+/** Wide screens get a sidebar and open tasks in a side panel instead of a sheet. */
+const DESKTOP = '(min-width: 1100px)';
+
+function useMedia(query) {
+  const [matches, setMatches] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const list = matchMedia(query);
+    const onChange = () => setMatches(list.matches);
+    list.addEventListener('change', onChange);
+    return () => list.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
+
+// ---- Icons -------------------------------------------------------------------
+
+const ICON_PATHS = {
+  plus: html`<path d="M9 3.5v11M3.5 9h11" />`,
+  close: html`<path d="M4.5 4.5l9 9M13.5 4.5l-9 9" />`,
+  chevron: html`<path d="M5 7l4 4 4-4" />`,
+  more: html`<circle cx="4" cy="9" r="1.1" /><circle cx="9" cy="9" r="1.1" /><circle cx="14" cy="9" r="1.1" />`,
+  tick: html`<path d="M4 9.4l3.2 3.2L14 5.6" />`,
+  tasks: html`<rect x="2.5" y="3" width="13" height="12" rx="3" /><path d="M5.5 7l1.5 1.5L9.5 6M11 7.5h2M5.5 11.5h7" />`,
+  history: html`<path d="M3 9a6 6 0 1 0 1.8-4.3M3 3v3h3" /><path d="M9 6v3.2l2 1.3" />`,
+  settings: html`<path d="M3 5h7M13 5h2M3 13h2M8 13h7" /><circle cx="11.5" cy="5" r="1.6" /><circle cx="6.5" cy="13" r="1.6" />`,
+  newTask: html`<path d="M3 4.5h8M3 8.5h8M3 12.5h4.5" /><path d="M13.5 10v6M10.5 13h6" />`,
+  claude: html`<path d="M9 1.5l1.9 5.6 5.6 1.9-5.6 1.9L9 16.5l-1.9-5.6L1.5 9l5.6-1.9z" />`,
+  import: html`<path d="M9 2.5v9M5.5 8L9 11.5 12.5 8M3 13.5v1.5h12v-1.5" />`,
+  lock: html`<rect x="3.5" y="8" width="11" height="7.5" rx="2" /><path d="M6 8V5.8a3 3 0 0 1 6 0V8" />`,
+  globe: html`<circle cx="9" cy="9" r="6.5" /><path d="M2.5 9h13M9 2.5c2 2.2 2 10.8 0 13M9 2.5c-2 2.2-2 10.8 0 13" />`,
+  key: html`<circle cx="6" cy="9" r="3" /><path d="M9 9h6.5M13 9v2.5M15.5 9v2" />`,
+  database: html`<ellipse cx="9" cy="4.5" rx="5.5" ry="2" /><path d="M3.5 4.5v9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-9M3.5 9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" />`,
+};
+
+/** A stroke icon on an 18px grid; it takes the text colour. */
+const Icon = ({ name, size = 18 }) =>
+  html`<svg class=${`i i-${name}`} width=${size} height=${size} viewBox="0 0 18 18" aria-hidden="true">
+    ${ICON_PATHS[name]}
+  </svg>`;
+
+const Wordmark = ({ tag = 'p' }) =>
+  html`<${tag} class="wordmark"><span class="the">The</span><span>Laterbase<span class="dot">.</span></span></${tag}>`;
+
 // ---- App ---------------------------------------------------------------------
 
 function App() {
@@ -94,6 +137,10 @@ function App() {
   }, []);
 
   if (!session) return html`<p class="loading">Loading…</p>`;
+  // First run, or signed in with setup not finished: the setup screens.
+  if (session.setupNeeded || (session.authenticated && session.setupComplete === false)) {
+    return html`<${Setup} session=${session} onDone=${checkSession} />`;
+  }
   if (!session.authenticated) return html`<${Login} session=${session} onLogin=${checkSession} />`;
   return html`<${Main} onLogout=${checkSession} />`;
 }
@@ -121,8 +168,7 @@ function Login({ session, onLogin }) {
       <img src="/icons/icon.svg" alt="" width="56" height="56" />
       <h1>The Laterbase<span class="accent">.</span></h1>
       <p class="tagline">Stick it on the laterbase.</p>
-      ${session.passwordSet
-        ? html`<form onSubmit=${submit}>
+      <form onSubmit=${submit}>
             <label for="password">Password</label>
             <input
               id="password"
@@ -135,8 +181,13 @@ function Login({ session, onLogin }) {
             />
             <button class="primary" disabled=${busy}>${busy ? 'Signing in…' : 'Sign in'}</button>
             ${error && html`<p class="error" role="alert">${error}</p>`}
-          </form>`
-        : html`<p>No password is set yet. On the server, run <code>npm run set-password</code>, then reload.</p>`}
+          </form>
+      <details class="forgot">
+        <summary>Forgotten your password?</summary>
+        <p>On your server, in the Laterbase folder, run this and choose a new one:</p>
+        <${CopyField} value="docker compose exec laterbase node src/cli/set-password.ts" label="Command to reset the password" />
+        <p class="hint">Running it on your own computer? Use <code>npm run set-password</code> instead.</p>
+      </details>
     </main>
   `;
 }
@@ -150,7 +201,18 @@ function Main({ onLogout }) {
   const [collapsed, setCollapsed] = usePersistentState('laterbase.collapsed', {});
   const [openTaskId, setOpenTaskId] = useState(null);
   const [openProjectId, setOpenProjectId] = useState(null);
+  const [newTask, setNewTask] = useState(null);
+  const [ai, setAi] = useState(false);
   const [toast, setToast] = useState(null);
+
+  // Whether Claude can help (a key is set): checked again whenever the board shows.
+  useEffect(() => {
+    if (view !== 'tasks') return;
+    api('GET', '/api/settings').then(
+      (r) => setAi(r.data.ai.available && r.data.ai.keySet),
+      () => {},
+    );
+  }, [view]);
 
   const load = useCallback(async () => {
     try {
@@ -168,8 +230,8 @@ function Main({ onLogout }) {
   }, [showFinished]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (view === 'tasks') load();
+  }, [load, view]);
 
   // Pick up changes made elsewhere (Claude, another device) when coming back to the app.
   useEffect(() => {
@@ -213,81 +275,203 @@ function Main({ onLogout }) {
       for (const s of t.subtasks) tasksById.set(s.id, s);
     }
   }
-  const ctx = { act, allProjects, setOpenTaskId, setOpenProjectId, collapsed, setCollapsed };
+  /** Opens the new-task form, with a project already chosen (null for the Inbox). */
+  const openNewTask = (projectId = null) => {
+    setOpenTaskId(null);
+    setOpenProjectId(null);
+    setNewTask({ projectId, key: Date.now() });
+  };
+  const ctx = { act, allProjects, openTaskId, setOpenTaskId: (id) => {
+    if (id !== null) setNewTask(null);
+    setOpenTaskId(id);
+  }, setOpenProjectId, collapsed, setCollapsed, openNewTask, ai };
 
   const active = board?.projects.filter((p) => p.status === 'active') ?? [];
   const deferred = board?.projects.filter((p) => p.status === 'deferred') ?? [];
   const archived = board?.projects.filter((p) => p.status === 'archived') ?? [];
+  const panelOpen = openTaskId !== null || openProjectId !== null || newTask !== null;
+
+  /** From the sidebar: show the board, unfold that list and scroll to it. */
+  const jumpTo = (key) => {
+    setView('tasks');
+    setCollapsed((c) => ({ ...c, [key]: false }));
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() =>
+        document.getElementById(`section-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+      ),
+    );
+  };
+
+  const showFinishedToggle = html`<label class="toggle">
+    <input type="checkbox" checked=${showFinished} onChange=${(e) => setShowFinished(e.target.checked)} />
+    Show done tasks and archived projects
+  </label>`;
 
   return html`
-    <header class="topbar">
-      <h1 class="wordmark"><span class="the">The</span><span>Laterbase<span class="dot">.</span></span></h1>
-      <nav>
-        <button class=${view === 'tasks' ? 'tab on' : 'tab'} onClick=${() => setView('tasks')}>Tasks</button>
-        <button class=${view === 'history' ? 'tab on' : 'tab'} onClick=${() => setView('history')}>History</button>
-      </nav>
-    </header>
+    <div class=${`shell ${panelOpen ? 'panel-open' : ''}`}>
+      <header class="topbar">
+        <${Wordmark} tag="h1" />
+        <nav class="tabs" aria-label="Views">
+          ${VIEWS.map(
+            (v) => html`<button
+              class=${view === v.id ? 'tab on' : 'tab'}
+              aria-current=${view === v.id ? 'page' : undefined}
+              onClick=${() => setView(v.id)}
+            >
+              ${v.label}
+            </button>`,
+          )}
+        </nav>
+      </header>
 
-    ${view === 'history'
-      ? html`<${History} act=${act} onLogout=${logout} />`
-      : html`
-          <main class="board">
-            <${QuickAdd} projects=${active.concat(deferred)} act=${act} />
-            ${error && html`<p class="error" role="alert">${error} <button class="link" onClick=${load}>Retry</button></p>`}
-            ${!board
-              ? !error && html`<p class="loading">Loading…</p>`
-              : html`
-                  <${Section}
-                    id="inbox"
-                    title="Inbox"
-                    tasks=${board.inbox}
-                    ctx=${ctx}
-                    inbox
-                    empty="Inbox clear."
-                  />
-                  ${active.map((p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} />`)}
-                  <${NewProject} act=${act} />
-                  ${deferred.length > 0 &&
-                  html`<h2 class="group">Deferred projects</h2>
-                    ${deferred.map(
-                      (p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} defaultCollapsed />`,
-                    )}`}
-                  ${archived.length > 0 &&
-                  html`<h2 class="group">Archived projects</h2>
-                    ${archived.map(
-                      (p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} defaultCollapsed />`,
-                    )}`}
-                  <label class="toggle">
-                    <input type="checkbox" checked=${showFinished} onChange=${(e) => setShowFinished(e.target.checked)} />
-                    Show done tasks and archived projects
-                  </label>
-                `}
-          </main>
-        `}
+      <${Sidebar}
+        onNewTask=${() => {
+          setView('tasks');
+          openNewTask(null);
+        }}
+        view=${view}
+        setView=${setView}
+        board=${board}
+        onJump=${jumpTo}
+        toggle=${showFinishedToggle}
+        onLogout=${logout}
+      />
+
+      <div class="content">
+        ${view === 'history'
+          ? html`<${History} act=${act} />`
+          : view === 'settings'
+          ? html`<${SettingsPage} onLogout=${logout} onChanged=${load} />`
+          : html`
+              <main class="board">
+                <${QuickAdd} projects=${active.concat(deferred)} act=${act} ai=${ai} onNewTask=${() => openNewTask(null)} />
+                ${error && html`<p class="error" role="alert">${error} <button class="link" onClick=${load}>Retry</button></p>`}
+                ${!board
+                  ? !error && html`<p class="loading">Loading…</p>`
+                  : html`
+                      <${Section}
+                        id="inbox"
+                        title="Inbox"
+                        tasks=${board.inbox}
+                        ctx=${ctx}
+                        inbox
+                        empty="Inbox clear."
+                      />
+                      <div class="projects">
+                        ${active.map((p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} />`)}
+                      </div>
+                      <${NewProject} act=${act} />
+                      ${deferred.length > 0 &&
+                      html`<h2 class="group">Deferred projects</h2>
+                        ${deferred.map(
+                          (p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} defaultCollapsed />`,
+                        )}`}
+                      ${archived.length > 0 &&
+                      html`<h2 class="group">Archived projects</h2>
+                        ${archived.map(
+                          (p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} defaultCollapsed />`,
+                        )}`}
+                      <div class="board-toggle">${showFinishedToggle}</div>
+                    `}
+              </main>
+            `}
+      </div>
+    </div>
 
     ${openTaskId !== null &&
     html`<${TaskSheet}
+      key=${openTaskId}
       taskId=${openTaskId}
       knownTask=${tasksById.get(openTaskId)}
       ctx=${ctx}
       onClose=${() => setOpenTaskId(null)}
     />`}
+    ${newTask !== null &&
+    html`<${NewTaskSheet}
+      key=${newTask.key}
+      projectId=${newTask.projectId}
+      ctx=${ctx}
+      onClose=${() => setNewTask(null)}
+    />`}
     ${openProjectId !== null &&
     html`<${ProjectSheet}
+      key=${openProjectId}
       project=${allProjects.find((p) => p.id === openProjectId)}
       act=${act}
+      ai=${ai}
       onClose=${() => setOpenProjectId(null)}
     />`}
     ${toast && html`<${Toast} toast=${toast} onUndo=${undo} onDone=${() => setToast(null)} />`}
   `;
 }
 
+const VIEWS = [
+  { id: 'tasks', label: 'Tasks', icon: 'tasks' },
+  { id: 'history', label: 'History', icon: 'history' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+];
+
+const openCount = (tasks) => tasks.filter((t) => t.status === 'open').length;
+
+/** Wide screens only (CSS hides it otherwise): the views, every list with its open count, and the board toggle. */
+function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask }) {
+  const projects = board?.projects ?? [];
+  const list = (key, name, tasks, kind) => html`<li>
+    <button class=${`list-link ${kind}`} onClick=${() => onJump(key)}>
+      <span class="list-mark" aria-hidden="true"></span>
+      <span class="list-name">${name}</span>
+      <span class="list-count">${openCount(tasks) || ''}</span>
+    </button>
+  </li>`;
+  const active = projects.filter((p) => p.status === 'active');
+  const deferred = projects.filter((p) => p.status === 'deferred');
+  return html`<aside class="sidebar">
+    <${Wordmark} />
+    <button class="primary new-task-side" onClick=${onNewTask}><${Icon} name="plus" />Add task</button>
+    <nav class="side-nav" aria-label="Views">
+      ${VIEWS.map(
+        (v) => html`<button
+          class=${view === v.id ? 'on' : ''}
+          aria-current=${view === v.id ? 'page' : undefined}
+          onClick=${() => setView(v.id)}
+        >
+          <${Icon} name=${v.icon} />${v.label}
+        </button>`,
+      )}
+    </nav>
+    ${board &&
+    html`<nav class="side-lists" aria-label="Lists">
+        <h2>Lists</h2>
+        <ul>
+          ${list('inbox', 'Inbox', board.inbox, 'inbox')}
+          ${active.map((p) => list(String(p.id), p.name, p.tasks, 'project'))}
+        </ul>
+        ${deferred.length > 0 &&
+        html`<h2>Deferred</h2>
+          <ul class="deferred">
+            ${deferred.map((p) => list(String(p.id), p.name, p.tasks, 'project'))}
+          </ul>`}
+      </nav>
+      <div class="side-foot">
+        ${toggle}
+        <button class="link quiet" onClick=${onLogout}>Sign out of this device</button>
+      </div>`}
+  </aside>`;
+}
+
 // ---- Quick add ---------------------------------------------------------------
 
-function QuickAdd({ projects, act }) {
+/**
+ * The add-task bar. With a Claude key, Enter asks Claude to read what was typed
+ * and shows its suggestion as an editable card: nothing is added until "Add".
+ * Without one, Enter adds it straight away (a #tag files it under a project).
+ */
+function QuickAdd({ projects, act, ai, onNewTask }) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [suggestion, setSuggestion] = useState(null);
+  const [error, setError] = useState('');
   const input = useRef(null);
 
   const tags = new Map(projects.map((p) => [projectTag(p.name), p]));
@@ -314,9 +498,15 @@ function QuickAdd({ projects, act }) {
     input.current?.focus();
   };
 
-  const submit = async (e) => {
-    e.preventDefault();
-    if (!text.trim() || busy) return;
+  const done = (result) => {
+    if (!result) return;
+    setText('');
+    setSuggestion(null);
+    input.current?.focus();
+  };
+
+  /** Adds the text as typed, by the #tag rules. */
+  const addAsTyped = async () => {
     setBusy(true);
     const result = await act('POST', '/api/quick-add', { text }, (r) => {
       const where = r.project ? r.project.name : 'Inbox';
@@ -324,28 +514,98 @@ function QuickAdd({ projects, act }) {
       return `Added to ${where}${extra}`;
     });
     setBusy(false);
-    if (result) setText('');
-    input.current?.focus();
+    done(result);
   };
 
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!text.trim() || busy) return;
+    if (!ai) return addAsTyped();
+    setBusy(true);
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/quick-add/read', { text, today: todayIso() });
+      setSuggestion({
+        readBy: data.readBy,
+        notice: data.notice,
+        tasks: data.tasks.map((t) => ({
+          key: nextKey(),
+          title: t.title,
+          projectId: t.projectId === null ? '' : String(t.projectId),
+          dueDate: t.dueDate ?? '',
+          notes: t.notes,
+          subtasks: t.subtasks.map((title) => ({ key: nextKey(), title })),
+        })),
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const edit = (fn) =>
+    setSuggestion((s) => {
+      const tasks = structuredClone(s.tasks);
+      fn(tasks);
+      return { ...s, tasks };
+    });
+
+  const confirm = async (e) => {
+    e.preventDefault();
+    const tasks = suggestion.tasks
+      .filter((t) => t.title.trim())
+      .map((t) => ({
+        title: t.title.trim(),
+        projectId: t.projectId === '' ? null : Number(t.projectId),
+        dueDate: t.dueDate || null,
+        notes: t.notes?.trim() ? t.notes.trim() : null,
+        subtasks: t.subtasks.map((s) => s.title.trim()).filter(Boolean),
+      }));
+    if (!tasks.length) return;
+    setBusy(true);
+    const where = (t) => projects.find((p) => p.id === t.projectId)?.name ?? 'Inbox';
+    const result = await act('POST', '/api/quick-add/confirm', { tasks }, () =>
+      tasks.length === 1 ? `Added to ${where(tasks[0])}` : `Added ${tasks.length} tasks`,
+    );
+    setBusy(false);
+    done(result);
+  };
+
+  const count = suggestion?.tasks.filter((t) => t.title.trim()).length ?? 0;
+  const hint = ai
+    ? '↵ Claude reads it and shows you before adding · #project files it'
+    : '↵ adds it to the Inbox · #project files it';
+
   return html`
-    <form class="quick-add" onSubmit=${submit}>
-      <div class="quick-row">
-        <input
-          ref=${input}
-          type="text"
-          enterkeyhint="done"
-          placeholder="Stick it on the laterbase…"
-          aria-label="New task"
-          value=${text}
-          onInput=${(e) => setText(e.target.value)}
-          onFocus=${() => setFocused(true)}
-          onBlur=${() => setFocused(false)}
-        />
-        <button class="primary" disabled=${busy || !text.trim()} aria-label="Add task">Add</button>
-      </div>
-      ${focused && html`<p class="quick-hint">↵ adds it to the Inbox · #project files it</p>`}
-      ${(focused || text) &&
+    <div class=${`quick-add ${suggestion ? 'open' : ''}`}>
+      <form class="quick-form" onSubmit=${submit}>
+        <div class=${`quick-row ${busy && ai ? 'reading' : ''}`}>
+          ${ai && html`<span class="quick-ai" title="Claude reads what you type"><${Icon} name="claude" size=${15} /></span>`}
+          <input
+            ref=${input}
+            type="text"
+            enterkeyhint=${ai ? 'go' : 'done'}
+            placeholder="Stick it on the laterbase…"
+            aria-label=${ai ? 'New task, read by Claude' : 'New task'}
+            value=${text}
+            onInput=${(e) => setText(e.target.value)}
+            onFocus=${() => setFocused(true)}
+            onBlur=${() => setFocused(false)}
+          />
+          <button class="primary add" disabled=${busy || !text.trim()} aria-label=${ai ? 'Read with Claude' : 'Add task'}>
+            <${Icon} name="plus" size=${20} />
+          </button>
+        </div>
+        <button type="button" class="new-task" onClick=${onNewTask} aria-label="Add a task with the full form">
+          <${Icon} name="newTask" /><span>Add task</span>
+        </button>
+      </form>
+      ${busy && ai && !suggestion && html`<p class="quick-hint reading-hint">Claude is reading it…</p>`}
+      ${error && html`<p class="error quick-error" role="alert">${error}</p>`}
+      ${!suggestion && !busy && focused && html`<p class="quick-hint">${hint}</p>`}
+      ${!suggestion &&
+      (focused || text) &&
       projects.length > 0 &&
       html`<div class="chips" aria-label="File under project">
         ${projects.map((p) => {
@@ -360,7 +620,101 @@ function QuickAdd({ projects, act }) {
           </button>`;
         })}
       </div>`}
-    </form>
+      ${suggestion &&
+      html`<form class=${`suggestion ${suggestion.readBy}`} onSubmit=${confirm} aria-label="Check before adding">
+        <div class="suggestion-head">
+          ${suggestion.readBy === 'claude'
+            ? html`<span class="read-by claude"><${Icon} name="claude" size=${11} />Claude suggests</span>`
+            : html`<span class="read-by">As typed</span>`}
+          <span class="hint">Change anything, then add.</span>
+          <button
+            type="button"
+            class="icon"
+            aria-label="Dismiss"
+            onClick=${() => {
+              setSuggestion(null);
+              input.current?.focus();
+            }}
+          >
+            <${Icon} name="close" />
+          </button>
+        </div>
+        ${suggestion.notice && html`<p class="callout">${suggestion.notice}</p>`}
+        <ul class="suggestion-tasks">
+          ${suggestion.tasks.map(
+            (t, i) => html`<li key=${t.key}>
+              <div class="suggestion-title">
+                <input
+                  type="text"
+                  value=${t.title}
+                  aria-label="Task"
+                  placeholder="Task"
+                  onInput=${(e) => edit((ts) => (ts[i].title = e.target.value))}
+                />
+                ${suggestion.tasks.length > 1 &&
+                html`<button
+                  type="button"
+                  class="icon"
+                  aria-label=${`Remove ${t.title || 'this task'}`}
+                  onClick=${() => edit((ts) => ts.splice(i, 1))}
+                >
+                  <${Icon} name="close" size=${16} />
+                </button>`}
+              </div>
+              <div class="suggestion-fields">
+                <label>
+                  <span>Project</span>
+                  <select value=${t.projectId} onChange=${(e) => edit((ts) => (ts[i].projectId = e.target.value))}>
+                    <option value="">Inbox</option>
+                    ${projects.map((p) => html`<option value=${String(p.id)}>${p.name}</option>`)}
+                  </select>
+                </label>
+                <label>
+                  <span>Due</span>
+                  <input
+                    type="date"
+                    value=${t.dueDate}
+                    onInput=${(e) => edit((ts) => (ts[i].dueDate = e.target.value))}
+                  />
+                </label>
+              </div>
+              ${t.notes !== null &&
+              html`<label class="suggestion-notes">
+                <span>Notes</span>
+                <textarea rows="2" value=${t.notes} onInput=${(e) => edit((ts) => (ts[i].notes = e.target.value))}></textarea>
+              </label>`}
+              ${t.subtasks.length > 0 &&
+              html`<ul class="suggestion-subtasks" aria-label="Sub-tasks">
+                ${t.subtasks.map(
+                  (s, si) => html`<li key=${s.key}>
+                    <input
+                      type="text"
+                      value=${s.title}
+                      aria-label="Sub-task"
+                      onInput=${(e) => edit((ts) => (ts[i].subtasks[si].title = e.target.value))}
+                    />
+                    <button
+                      type="button"
+                      class="icon"
+                      aria-label=${`Remove ${s.title || 'this sub-task'}`}
+                      onClick=${() => edit((ts) => ts[i].subtasks.splice(si, 1))}
+                    >
+                      <${Icon} name="close" size=${16} />
+                    </button>
+                  </li>`,
+                )}
+              </ul>`}
+            </li>`,
+          )}
+        </ul>
+        <div class="row">
+          <button class="primary" disabled=${busy || count === 0}>
+            ${busy ? 'Adding…' : count > 1 ? `Add ${count} tasks` : 'Add task'}
+          </button>
+          ${suggestion.readBy === 'claude' && html`<button type="button" disabled=${busy} onClick=${addAsTyped}>Add as typed</button>`}
+        </div>
+      </form>`}
+    </div>
   `;
 }
 
@@ -370,20 +724,25 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
   const key = String(id);
   const isCollapsed = ctx.collapsed[key] ?? !!defaultCollapsed;
   const toggle = () => ctx.setCollapsed({ ...ctx.collapsed, [key]: !isCollapsed });
-  const openCount = tasks.filter((t) => t.status === 'open').length;
+  const count = openCount(tasks);
   const name = title ?? project.name;
 
   return html`
-    <section class=${`section ${inbox ? 'inbox' : ''} ${project?.status ?? ''}`}>
+    <section id=${`section-${key}`} class=${`section ${inbox ? 'inbox' : 'project'} ${project?.status ?? ''}`}>
       <div class="section-head">
         <button class="collapse" aria-expanded=${!isCollapsed} onClick=${toggle}>
-          <span class="caret" aria-hidden="true">▾</span>
+          <span class="caret"><${Icon} name="chevron" size=${14} /></span>
           <h2>${name}</h2>
-          <span class="count">${openCount || ''}</span>
+          <span class="count">${count || ''}</span>
         </button>
+        ${inbox && count > 0 && html`<span class="section-note">To sort</span>`}
+        ${(inbox || project?.status !== 'archived') &&
+        html`<button class="icon" aria-label=${`Add a task to ${name}`} onClick=${() => ctx.openNewTask(project?.id ?? null)}>
+          <${Icon} name="plus" />
+        </button>`}
         ${project &&
         html`<button class="icon" aria-label=${`${name} options`} onClick=${() => ctx.setOpenProjectId(project.id)}>
-          ⋯
+          <${Icon} name="more" />
         </button>`}
       </div>
       ${!isCollapsed &&
@@ -416,19 +775,24 @@ function TaskRow({ task, ctx, inbox, sub }) {
     const project = ctx.allProjects.find((p) => p.id === projectId);
     ctx.act('PATCH', `/api/tasks/${task.id}`, { projectId }, `Moved to ${project?.name}`);
   };
+  const hasMeta = task.status === 'deferred' || due || task.notes;
+  const selected = ctx.openTaskId === task.id;
   return html`
-    <li class=${`task ${task.status} ${sub ? 'sub' : ''}`}>
+    <li class=${`task ${task.status} ${sub ? 'sub' : ''} ${selected ? 'selected' : ''}`}>
       <div class="task-row">
         <${Check} task=${task} act=${ctx.act} />
-        <button class="title" onClick=${() => ctx.setOpenTaskId(task.id)}>
-          <span>${task.title}</span>
-          ${task.status === 'deferred' && html`<span class="badge">deferred</span>`}
-          ${due && html`<span class=${`badge due ${due.tone}`}>${due.text}</span>`}
-          ${task.notes && html`<span class="badge" title="Has notes">✎</span>`}
+        <button class="title" aria-current=${selected ? 'true' : undefined} onClick=${() => ctx.setOpenTaskId(task.id)}>
+          <span class="title-text">${task.title}</span>
+          ${hasMeta &&
+          html`<span class="badges">
+            ${task.status === 'deferred' && html`<span class="badge">Deferred</span>`}
+            ${due && html`<span class=${`badge due ${due.tone}`}>${due.text}</span>`}
+            ${task.notes && html`<span class="badge">Notes</span>`}
+          </span>`}
         </button>
         ${inbox &&
-        html`<select class="file-to" aria-label="Move to project" onChange=${fileTo} value="">
-          <option value="" disabled>Move…</option>
+        html`<select class="file-to" aria-label=${`Move ${task.title} to a project`} onChange=${fileTo} value="">
+          <option value="" disabled>File…</option>
           ${ctx.allProjects
             .filter((p) => p.status !== 'archived')
             .map((p) => html`<option value=${p.id}>${p.name}</option>`)}
@@ -445,7 +809,7 @@ function TaskRow({ task, ctx, inbox, sub }) {
 function NewProject({ act }) {
   const [name, setName] = useState('');
   const [open, setOpen] = useState(false);
-  if (!open) return html`<button class="link add-project" onClick=${() => setOpen(true)}>+ New project</button>`;
+  if (!open) return html`<button class="add-project" onClick=${() => setOpen(true)}><${Icon} name="plus" size=${14} />New project</button>`;
   const submit = async (e) => {
     e.preventDefault();
     const created = await act('POST', '/api/projects', { name }, (p) => `Created ${p.name}`);
@@ -470,36 +834,140 @@ function NewProject({ act }) {
 
 // ---- Sheets (dialogs) ----------------------------------------------------------
 
+/**
+ * A bottom sheet on phones. On wide screens it's a panel beside the board instead,
+ * so the board stays usable: pick another task and the panel follows.
+ */
 function Sheet({ title, onClose, children }) {
   const ref = useRef(null);
+  const panel = useMedia(DESKTOP);
   useEffect(() => {
     const dialog = ref.current;
-    dialog.showModal();
+    if (dialog.open) dialog.close();
+    if (panel) dialog.show();
+    else dialog.showModal();
     const onCancel = (e) => {
       e.preventDefault();
       onClose();
     };
+    // A panel isn't modal, so Escape doesn't reach it as a cancel event.
+    const onKey = (e) => e.key === 'Escape' && !e.defaultPrevented && onClose();
     dialog.addEventListener('cancel', onCancel);
-    return () => dialog.removeEventListener('cancel', onCancel);
-  }, []);
+    if (panel) document.addEventListener('keydown', onKey);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [panel]);
   // Clicking the backdrop (the dialog element itself, outside its content) closes it.
   const onClick = (e) => e.target === ref.current && onClose();
-  return html`<dialog ref=${ref} class="sheet" onClick=${onClick} aria-label=${title}>
+  return html`<dialog ref=${ref} class=${panel ? 'sheet panel' : 'sheet'} onClick=${onClick} aria-label=${title}>
     <div class="sheet-body">
       <div class="sheet-head">
-        <h2>${title}</h2>
-        <button class="icon" aria-label="Close" onClick=${onClose}>✕</button>
+        <h2><span class="dot" aria-hidden="true"></span>${title}</h2>
+        <button class="icon" aria-label="Close" onClick=${onClose}><${Icon} name="close" /></button>
       </div>
       ${children}
     </div>
   </dialog>`;
 }
 
+// ---- Tidy with Claude: shared bits ------------------------------------------------
+
+function AiButton({ busy, disabled, onClick, children }) {
+  return html`<button type="button" class="ai-button" disabled=${busy || disabled} onClick=${onClick}>
+    <${Icon} name="claude" size=${14} />${busy ? 'Claude is thinking…' : children}
+  </button>`;
+}
+
+/** Says the form now holds Claude's suggestion, with a way back. */
+function AiBanner({ onUndo, children }) {
+  return html`<div class="ai-banner">
+    <span class="read-by claude"><${Icon} name="claude" size=${11} />Claude's suggestion</span>
+    <span class="hint">${children ?? 'Filled in below. Change anything, then save.'}</span>
+    <button type="button" class="link" onClick=${onUndo}>Undo</button>
+  </div>`;
+}
+
+/** Sub-tasks still to be added: editable rows, each removable, plus "Add a sub-task". */
+function SubtaskDrafts({ items, setItems, title = 'Sub-tasks to add' }) {
+  const update = (i, value) => setItems(items.map((s, j) => (j === i ? { ...s, title: value } : s)));
+  const add = () => {
+    const key = nextKey();
+    setItems([...items, { key, title: '' }]);
+    focusRow(key);
+  };
+  return html`<div class="subtask-drafts">
+    ${items.length > 0 && html`<span class="drafts-label">${title}</span>`}
+    ${items.length > 0 &&
+    html`<ul>
+      ${items.map(
+        (s, i) => html`<li key=${s.key}>
+          <${TitleBox}
+            class="step-box"
+            value=${s.title}
+            data-key=${s.key}
+            aria-label="Sub-task"
+            placeholder="Sub-task"
+            onValue=${(value) => update(i, value)}
+          />
+          <button
+            type="button"
+            class="icon"
+            aria-label=${`Remove ${s.title || 'this sub-task'}`}
+            onClick=${() => setItems(items.filter((_, j) => j !== i))}
+          >
+            <${Icon} name="close" size=${16} />
+          </button>
+        </li>`,
+      )}
+    </ul>`}
+    <button type="button" class="link draft-add" onClick=${add}><${Icon} name="plus" size=${14} />Add a sub-task</button>
+  </div>`;
+}
+
+/** Grows a one-line text box to fit, so long titles wrap instead of being cut off. */
+const fitHeight = (el) => {
+  // Not laid out yet (still being built, or hidden): measuring now would give 0.
+  if (!el.isConnected || el.getClientRects().length === 0) return;
+  el.style.height = 'auto';
+  // scrollHeight leaves out the border, which the box's height includes.
+  el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+};
+/** A task title that wraps onto more lines as needed, but stays one line of text (Enter does nothing). */
+function TitleBox({ value, onValue, class: className = 'tidy-title', ...rest }) {
+  const ref = useRef(null);
+  // Refit whenever the text changes, however it changed (typing, Undo, Claude filling it in).
+  useEffect(() => {
+    const el = ref.current;
+    if (el) requestAnimationFrame(() => fitHeight(el));
+  }, [value]);
+  return html`<textarea
+    rows="1"
+    class=${className}
+    ref=${ref}
+    value=${value}
+    onKeyDown=${(e) => e.key === 'Enter' && e.preventDefault()}
+    onInput=${(e) => {
+      fitHeight(e.target);
+      onValue(e.target.value.replace(/\s*\n\s*/g, ' '));
+    }}
+    ...${rest}
+  ></textarea>`;
+}
+
+const filledTitles = (items) => items.map((s) => s.title.trim()).filter(Boolean);
+
 function TaskSheet({ taskId, knownTask, ctx, onClose }) {
   const [task, setTask] = useState(knownTask ?? null);
   const [subtasks, setSubtasks] = useState(knownTask?.subtasks ?? []);
   const [form, setForm] = useState(null);
   const [newSub, setNewSub] = useState('');
+  // Claude's tidy-up of this task and its sub-tasks, once asked for.
+  const [review, setReview] = useState(null);
+  const [tidyBusy, setTidyBusy] = useState(false);
+  const [tidyError, setTidyError] = useState('');
+  const [planning, setPlanning] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -546,6 +1014,19 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     if (saved) onClose();
   };
 
+  const askClaude = async () => {
+    setTidyBusy(true);
+    setTidyError('');
+    try {
+      const { data } = await api('POST', '/api/ai/tidy', { taskId: task.id, today: todayIso() });
+      setReview(toReview(data));
+    } catch (err) {
+      setTidyError(err.message);
+    } finally {
+      setTidyBusy(false);
+    }
+  };
+
   const setStatus = async (status, message) => {
     const saved = await ctx.act('PATCH', `/api/tasks/${task.id}`, { status }, message);
     if (saved) onClose();
@@ -565,7 +1046,48 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     onInput: (e) => setForm({ ...form, [name]: e.target.value }),
   });
 
-  return html`<${Sheet} title=${parent ? 'Sub-task' : 'Task'} onClose=${onClose}>
+  const where = ctx.allProjects.find((p) => p.id === task.projectId)?.name ?? 'Inbox';
+  const subsDone = subtasks.filter((s) => s.status === 'done').length;
+
+  if (review) {
+    return html`<${Sheet} title=${`Tidy · ${task.title}`} onClose=${onClose}>
+      <${ProposalReview}
+        review=${review}
+        setReview=${setReview}
+        target=${{ kind: 'task', id: task.id, name: task.title }}
+        act=${ctx.act}
+        done="Tidied"
+        onDone=${() => {
+          setReview(null);
+          refresh();
+        }}
+        onDiscard=${() => setReview(null)}
+      />
+    </${Sheet}>`;
+  }
+
+  if (planning) {
+    return html`<${Sheet} title=${`Plan · ${task.title}`} onClose=${onClose}>
+      <${PlanFlow}
+        target=${{ kind: 'task', id: task.id, name: task.title }}
+        act=${ctx.act}
+        onDone=${() => {
+          setPlanning(false);
+          refresh();
+        }}
+        onCancel=${() => setPlanning(false)}
+      />
+    </${Sheet}>`;
+  }
+
+  return html`<${Sheet} title=${`${parent ? 'Sub-task' : 'Task'} · ${where}`} onClose=${onClose}>
+    ${ctx.ai &&
+    !parent &&
+    html`<div class="ai-actions">
+      <${AiButton} busy=${tidyBusy} disabled=${dirty} onClick=${askClaude}>Tidy</${AiButton}>
+      <${AiButton} disabled=${tidyBusy || dirty} onClick=${() => setPlanning(true)}>Plan steps</${AiButton}>
+    </div>`}
+    ${tidyError && html`<p class="error" role="alert">${tidyError}</p>`}
     <form class="task-form" onSubmit=${save}>
       <label>Title <input type="text" class="title-input" required ...${field('title')} /></label>
       <label>Notes <textarea rows="3" ...${field('notes')}></textarea></label>
@@ -583,6 +1105,7 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
       </div>
       ${parent && html`<p class="hint">Moving a sub-task to another project takes it out of its parent task.</p>`}
       <div class="actions">
+        <span class="meta">${dirty ? 'Unsaved changes' : ''}</span>
         <button class="primary" disabled=${!dirty || !form.title.trim()}>Save</button>
       </div>
     </form>
@@ -590,7 +1113,7 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     <div class="status-actions">
       ${task.status === 'open'
         ? html`
-            <button onClick=${() => setStatus('done', `Done: ${task.title}`)}>✓ Done</button>
+            <button class="done" onClick=${() => setStatus('done', `Done: ${task.title}`)}><${Icon} name="tick" size=${16} />Done</button>
             <button onClick=${() => setStatus('deferred', 'Deferred')}>Defer</button>
             <button class="danger" onClick=${() => setStatus('dropped', 'Dropped')}>Drop</button>
           `
@@ -600,7 +1123,7 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
 
     ${!parent &&
     html`<div class="subtask-editor">
-      <h3>Sub-tasks</h3>
+      <h3>Sub-tasks ${subtasks.length > 0 && html`<span>${subsDone}/${subtasks.length}</span>`}</h3>
       <ul class="tasks">
         ${subtasks.map(
           (s) => html`<li class=${`task ${s.status}`}>
@@ -609,7 +1132,7 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
                 await ctx.act(...args);
                 refresh();
               }} />
-              <button class="title" onClick=${() => ctx.setOpenTaskId(s.id)}><span>${s.title}</span></button>
+              <button class="title" onClick=${() => ctx.setOpenTaskId(s.id)}><span class="title-text">${s.title}</span></button>
             </div>
           </li>`,
         )}
@@ -634,14 +1157,69 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
   </${Sheet}>`;
 }
 
-function ProjectSheet({ project, act, onClose }) {
+function ProjectSheet({ project, act, ai, onClose }) {
   const [name, setName] = useState(project?.name ?? '');
+  const [tidy, setTidy] = useState(null);
+  const [tidyBusy, setTidyBusy] = useState(false);
+  const [planning, setPlanning] = useState(false);
+  const [error, setError] = useState('');
   if (!project) return null;
   const patch = async (body, message) => {
     const saved = await act('PATCH', `/api/projects/${project.id}`, body, message);
     if (saved) onClose();
   };
+  const askClaude = async () => {
+    setTidyBusy(true);
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/tidy', { projectId: project.id, today: todayIso() });
+      setTidy(toReview(data));
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTidyBusy(false);
+    }
+  };
+
+  if (planning) {
+    return html`<${Sheet} title=${`Plan · ${project.name}`} onClose=${onClose}>
+      <${PlanFlow}
+        target=${{ kind: 'project', id: project.id, name: project.name }}
+        act=${act}
+        onDone=${onClose}
+        onCancel=${() => setPlanning(false)}
+      />
+    </${Sheet}>`;
+  }
+
+  if (tidy) {
+    return html`<${Sheet} title=${`Tidy · ${project.name}`} onClose=${onClose}>
+      <${ProposalReview}
+        review=${tidy}
+        setReview=${setTidy}
+        target=${{ kind: 'project', id: project.id, name: project.name }}
+        act=${act}
+        done="Tidied"
+        onDone=${onClose}
+        onDiscard=${() => setTidy(null)}
+      />
+    </${Sheet}>`;
+  }
+
   return html`<${Sheet} title="Project" onClose=${onClose}>
+    ${ai &&
+    project.status !== 'archived' &&
+    html`<div class="stack">
+      <div class="ai-actions">
+        <${AiButton} busy=${tidyBusy} onClick=${askClaude}>Tidy</${AiButton}>
+        <${AiButton} disabled=${tidyBusy} onClick=${() => setPlanning(true)}>Plan</${AiButton}>
+      </div>
+      <p class="hint">
+        <strong>Tidy</strong> rewords, regroups, merges, splits and clears out what's there. <strong>Plan</strong>
+        adds what's missing and reworks what's there to fit. You check every change before it's made.
+      </p>
+    </div>`}
+    ${error && html`<p class="error" role="alert">${error}</p>`}
     <form
       class="inline-form"
       onSubmit=${(e) => {
@@ -664,28 +1242,447 @@ function ProjectSheet({ project, act, onClose }) {
   </${Sheet}>`;
 }
 
+/**
+ * Plan with Claude: an optional goal, Claude's questions if it has any (each
+ * can be skipped), then the plan as an editable preview. For a project it
+ * plans new tasks with sub-tasks; for a task, its steps. Nothing is added
+ * until "Add".
+ */
+function PlanFlow({ target, act, onDone, onCancel }) {
+  const [stage, setStage] = useState('goal'); // goal → asking → questions → planning → preview
+  const [goal, setGoal] = useState('');
+  const [questions, setQuestions] = useState([]);
+  const [plan, setPlan] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const forProject = target.kind === 'project';
+  const base = forProject ? { projectId: target.id } : { taskId: target.id };
+
+  const makePlan = async (answers) => {
+    setStage('planning');
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/plan', { ...base, goal, answers, today: todayIso() });
+      setPlan(toReview(data));
+      setStage('preview');
+    } catch (err) {
+      setError(err.message);
+      setStage(answers.length ? 'questions' : 'goal');
+    }
+  };
+
+  const askQuestions = async (e) => {
+    e.preventDefault();
+    setStage('asking');
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/plan/questions', { ...base, goal, today: todayIso() });
+      if (data.questions.length === 0) return makePlan([]);
+      setQuestions(data.questions.map((q) => ({ ...q, answer: '' })));
+      setStage('questions');
+    } catch (err) {
+      setError(err.message);
+      setStage('goal');
+    }
+  };
+
+  const answers = () => questions.map((q) => ({ question: q.question, answer: q.answer }));
+  const setAnswer = (i, answer) => setQuestions(questions.map((q, j) => (j === i ? { ...q, answer } : q)));
+  const thinking = (text) => html`<p class="status thinking"><span class="pulse" aria-hidden="true"></span>${text}</p>`;
+  const errorLine = error && html`<p class="error" role="alert">${error}</p>`;
+
+  if (stage === 'asking') return thinking('Claude is working out what to ask…');
+  if (stage === 'planning') return thinking('Claude is making a plan…');
+
+  if (stage === 'goal') {
+    return html`<form class="stack plan" onSubmit=${askQuestions}>
+      <label class="label" for="plan-goal">What should the plan cover? (optional)</label>
+      <textarea
+        id="plan-goal"
+        rows="3"
+        autofocus
+        placeholder=${forProject ? 'e.g. Get the boards ready for a production run by March' : 'e.g. What done looks like, or what’s already sorted'}
+        value=${goal}
+        onInput=${(e) => setGoal(e.target.value)}
+      ></textarea>
+      <p class="hint">
+        Claude ${forProject ? 'plans new tasks and their steps' : 'plans the steps'}, asking a few questions first if it
+        needs to. You'll see the plan, and can change it, before anything is added.
+      </p>
+      ${errorLine}
+      <div class="row">
+        <button class="ai-button"><${Icon} name="claude" size=${14} />Next</button>
+        <button type="button" onClick=${onCancel}>Cancel</button>
+      </div>
+    </form>`;
+  }
+
+  if (stage === 'questions') {
+    return html`<form
+      class="stack plan"
+      onSubmit=${(e) => {
+        e.preventDefault();
+        makePlan(answers());
+      }}
+    >
+      <div class="ai-banner">
+        <span class="read-by claude"><${Icon} name="claude" size=${11} />A few questions</span>
+        <span class="hint">Answer what you can. Any you leave blank are skipped.</span>
+      </div>
+      ${questions.map(
+        (q, i) => html`<div class="plan-question">
+          <label class="question" for=${`plan-q${i}`}>${q.question}</label>
+          ${q.choices.length > 0 &&
+          html`<div class="chips">
+            ${q.choices.map(
+              (choice) => html`<button
+                type="button"
+                class=${q.answer === choice ? 'chip on' : 'chip'}
+                aria-pressed=${q.answer === choice}
+                onClick=${() => setAnswer(i, q.answer === choice ? '' : choice)}
+              >
+                ${choice}
+              </button>`,
+            )}
+          </div>`}
+          <input
+            id=${`plan-q${i}`}
+            type="text"
+            placeholder=${q.choices.length ? 'Or type your own answer' : 'Your answer'}
+            value=${q.choices.includes(q.answer) ? '' : q.answer}
+            onInput=${(e) => setAnswer(i, e.target.value)}
+          />
+        </div>`,
+      )}
+      ${errorLine}
+      <div class="row">
+        <button class="primary">Make the plan</button>
+        <button type="button" onClick=${() => makePlan([])}>Skip questions</button>
+      </div>
+    </form>`;
+  }
+
+  // The plan, to change before anything is added.
+  return html`<${ProposalReview}
+    review=${plan}
+    setReview=${setPlan}
+    target=${target}
+    act=${act}
+    done="Planned"
+    onDone=${onDone}
+    onDiscard=${onCancel}
+    extraButton=${questions.length > 0 && html`<button onClick=${() => setStage('questions')}>Back to questions</button>`}
+  />`;
+}
+
+/** A proposal from the server, ready to edit: every row gets a key. */
+function toReview(data) {
+  return {
+    summary: data.summary,
+    tasks: data.tasks.map((t) => ({ ...t, key: nextKey(), subtasks: t.subtasks.map((st) => ({ ...st, key: nextKey() })) })),
+    removals: data.removals.map((r) => ({ ...r, key: nextKey() })),
+  };
+}
+
+/**
+ * Claude's proposed changes, from Tidy or Plan: tasks that change or are new,
+ * and tasks to remove. Every change is labelled and can be edited or undone
+ * here; tasks not shown stay as they are. Nothing changes until "Apply".
+ */
+function ProposalReview({ review, setReview, target, act, done, onDone, onDiscard, extraButton }) {
+  const [busy, setBusy] = useState(false);
+  const edit = (fn) =>
+    setReview((r) => {
+      const next = structuredClone(r);
+      fn(next);
+      return next;
+    });
+
+  const badges = (item, parentId) => {
+    if (!item.before) return [html`<span class="badge new">New</span>`];
+    const out = [];
+    if (parentId !== undefined && item.before.parentId !== parentId) {
+      out.push(html`<span class="badge moved">${item.before.parentId === null ? 'Now a step here' : 'Moved here'}</span>`);
+    }
+    if (parentId === undefined && item.before.parentId !== null) out.push(html`<span class="badge moved">Now its own task</span>`);
+    if (item.title.trim() !== item.before.title) out.push(html`<span class="badge changed">Renamed</span>`);
+    if (item.notes != null && item.notes.trim() !== item.before.notes.trim()) {
+      out.push(html`<span class="badge changed">${item.before.notes.trim() ? 'New description' : 'Described'}</span>`);
+    }
+    return out;
+  };
+  const was = (item) =>
+    item.before && item.title.trim() !== item.before.title && html`<p class="was">was “${item.before.title}”</p>`;
+
+  const tasks = review.tasks
+    .filter((t) => t.title.trim())
+    .map((t) => ({
+      id: t.id,
+      title: t.title.trim(),
+      notes: t.notes === null ? null : t.notes.trim(),
+      subtasks: t.subtasks.filter((st) => st.title.trim()).map((st) => ({ id: st.id, title: st.title.trim() })),
+    }));
+  const removals = review.removals.map((r) => ({ id: r.id, as: r.as }));
+  const changes =
+    review.tasks.reduce(
+      (n, t) => n + (badges(t).length > 0 ? 1 : 0) + t.subtasks.filter((st) => badges(st, t.id ?? 'new').length > 0).length,
+      0,
+    ) + review.removals.length;
+
+  const apply = async () => {
+    setBusy(true);
+    const key = target.kind === 'project' ? 'projectId' : 'taskId';
+    const ok = await act('POST', '/api/ai/apply', { [key]: target.id, tasks, removals }, `${done} ${target.name}`);
+    setBusy(false);
+    if (ok) onDone();
+  };
+
+  const removalLabel = (r) =>
+    r.as === 'done' ? 'Mark done' : r.mergedIntoTitle ? `Merge into “${r.mergedIntoTitle}”` : 'Drop';
+
+  return html`<div class="stack proposal">
+    <div class="ai-banner">
+      <span class="read-by claude"><${Icon} name="claude" size=${11} />Claude's suggestion</span>
+      <span class="hint">${review.summary}</span>
+    </div>
+    ${changes === 0 && review.tasks.length === 0
+      ? html`<p class="hint">Claude doesn't suggest any changes here.</p>`
+      : html`<p class="hint">
+          Change anything. × leaves a task as it is (or drops a new one), and tasks not shown stay as they are. Nothing
+          changes until you apply it, and one Undo takes it all back.
+        </p>`}
+    ${review.tasks.length > 0 &&
+    html`<ol class="tidy-tasks">
+      ${review.tasks.map(
+        (t, i) => html`<li key=${t.key} class=${t.before ? '' : 'is-new'}>
+          <div class="tidy-row">
+            <${TitleBox}
+              value=${t.title}
+              data-key=${t.key}
+              aria-label="Task"
+              placeholder="Task"
+              onValue=${(value) => edit((r) => (r.tasks[i].title = value))}
+            />
+            <button
+              type="button"
+              class="icon"
+              aria-label=${t.before ? `Leave ${t.before.title} as it is` : `Drop ${t.title || 'this task'}`}
+              title=${t.before ? 'Leave as it is' : 'Drop'}
+              onClick=${() => edit((r) => r.tasks.splice(i, 1))}
+            >
+              <${Icon} name="close" size=${16} />
+            </button>
+          </div>
+          <div class="tidy-badges">${badges(t)}</div>
+          ${was(t)}
+          ${t.notes !== null &&
+          html`<textarea
+            rows="2"
+            class="tidy-notes"
+            aria-label="Description"
+            value=${t.notes}
+            onInput=${(e) => edit((r) => (r.tasks[i].notes = e.target.value))}
+          ></textarea>`}
+          ${t.subtasks.length > 0 &&
+          html`<ul class="tidy-subtasks">
+            ${t.subtasks.map(
+              (st, si) => html`<li key=${st.key}>
+                <div class="tidy-row">
+                  <${TitleBox}
+                    class="step-box"
+                    value=${st.title}
+                    aria-label="Sub-task"
+                    onValue=${(value) => edit((r) => (r.tasks[i].subtasks[si].title = value))}
+                  />
+                  <button
+                    type="button"
+                    class="icon"
+                    aria-label=${st.before ? `Leave ${st.before.title} as it is` : `Drop ${st.title}`}
+                    onClick=${() => edit((r) => r.tasks[i].subtasks.splice(si, 1))}
+                  >
+                    <${Icon} name="close" size=${16} />
+                  </button>
+                </div>
+                <div class="tidy-badges">${badges(st, t.id ?? 'new')}</div>
+                ${was(st)}
+              </li>`,
+            )}
+          </ul>`}
+          <button
+            type="button"
+            class="link draft-add"
+            onClick=${() => {
+              const key = nextKey();
+              edit((r) => r.tasks[i].subtasks.push({ key, id: null, title: '', before: null }));
+              focusRow(key);
+            }}
+          >
+            <${Icon} name="plus" size=${14} />Add a step
+          </button>
+        </li>`,
+      )}
+    </ol>`}
+    ${review.removals.length > 0 &&
+    html`<div class="removals">
+      <h3>To remove</h3>
+      <ul>
+        ${review.removals.map(
+          (r, i) => html`<li key=${r.key}>
+            <div class="removal-head">
+              <span class="removal-title">${r.before.title}</span>
+              <span class=${`badge ${r.as === 'done' ? 'done-badge' : 'drop'}`}>${removalLabel(r)}</span>
+            </div>
+            <p class="hint">
+              ${r.reason}${r.before.subtasks > 0 ? ` Its ${r.before.subtasks} ${r.before.subtasks === 1 ? 'step goes' : 'steps go'} too.` : ''}
+            </p>
+            <button type="button" class="link" onClick=${() => edit((x) => x.removals.splice(i, 1))}>Keep it</button>
+          </li>`,
+        )}
+      </ul>
+    </div>`}
+    <div class="row">
+      <button class="primary" disabled=${busy || changes === 0} onClick=${apply}>
+        ${busy ? 'Applying…' : `Apply ${changes} ${changes === 1 ? 'change' : 'changes'}`}
+      </button>
+      ${extraButton}
+      <button disabled=${busy} onClick=${onDiscard}>Discard</button>
+    </div>
+  </div>`;
+}
+
+/**
+ * The full form for a new task, opened from "Add task" or a list's "+".
+ * "Tidy with Claude" fills in a description and sub-tasks to check first.
+ */
+function NewTaskSheet({ projectId, ctx, onClose }) {
+  const [form, setForm] = useState({
+    title: '',
+    notes: '',
+    dueDate: '',
+    projectId: projectId === null ? '' : String(projectId),
+  });
+  const [subtasks, setSubtasks] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [tidy, setTidy] = useState(null);
+  const [tidyBusy, setTidyBusy] = useState(false);
+  const [error, setError] = useState('');
+  const field = (name) => ({
+    value: form[name],
+    onInput: (e) => setForm({ ...form, [name]: e.target.value }),
+  });
+  const projects = ctx.allProjects.filter((p) => p.status !== 'archived');
+  const where = projects.find((p) => String(p.id) === form.projectId)?.name ?? 'Inbox';
+  const projectIdValue = form.projectId === '' ? null : Number(form.projectId);
+
+  const askClaude = async () => {
+    setTidyBusy(true);
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/task', {
+        title: form.title.trim(),
+        notes: form.notes,
+        projectId: projectIdValue,
+        dueDate: form.dueDate || null,
+        today: todayIso(),
+      });
+      setTidy({ before: { form, subtasks } });
+      setForm({ ...form, title: data.title, notes: data.notes ?? form.notes });
+      setSubtasks([...subtasks, ...data.subtasks.map((title) => ({ key: nextKey(), title }))]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTidyBusy(false);
+    }
+  };
+
+  const save = async (e) => {
+    e.preventDefault();
+    if (!form.title.trim()) return;
+    setBusy(true);
+    const subs = filledTitles(subtasks);
+    const task = {
+      title: form.title.trim(),
+      notes: form.notes.trim() || null,
+      dueDate: form.dueDate || null,
+      projectId: projectIdValue,
+    };
+    const created =
+      subs.length > 0
+        ? await ctx.act('POST', '/api/quick-add/confirm', { tasks: [{ ...task, subtasks: subs }] }, `Added to ${where}`)
+        : await ctx.act('POST', '/api/tasks', { ...task, notes: task.notes ?? undefined }, `Added to ${where}`);
+    setBusy(false);
+    if (created) onClose();
+  };
+
+  return html`<${Sheet} title=${`New task · ${where}`} onClose=${onClose}>
+    ${ctx.ai &&
+    (tidy
+      ? html`<${AiBanner}
+          onUndo=${() => {
+            setForm(tidy.before.form);
+            setSubtasks(tidy.before.subtasks);
+            setTidy(null);
+          }}
+        />`
+      : html`<${AiButton} busy=${tidyBusy} disabled=${!form.title.trim()} onClick=${askClaude}>
+          Tidy with Claude
+        </${AiButton}>`)}
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+    <form class="task-form" onSubmit=${save}>
+      <label>Title <input type="text" class="title-input" required autofocus ...${field('title')} /></label>
+      <label>Notes <textarea rows="3" ...${field('notes')}></textarea></label>
+      <${SubtaskDrafts} items=${subtasks} setItems=${setSubtasks} title="Sub-tasks" />
+      <div class="two">
+        <label>Due <input type="date" ...${field('dueDate')} /></label>
+        <label
+          >Project
+          <select ...${field('projectId')}>
+            <option value="">Inbox</option>
+            ${projects.map((p) => html`<option value=${String(p.id)}>${p.name}</option>`)}
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <span class="meta"></span>
+        <button class="primary" disabled=${busy || !form.title.trim()}>${busy ? 'Adding…' : 'Add task'}</button>
+      </div>
+    </form>
+  </${Sheet}>`;
+}
+
 // ---- History -------------------------------------------------------------------
 
-function History({ act, onLogout }) {
+const ACTOR_LABELS = { web: 'You', api: 'API', mcp: 'Claude', ai: 'AI', import: 'Import', system: 'System' };
+const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+/** "Today", "Yesterday", or the date, for grouping History. */
+function dayLabel(at) {
+  const d = new Date(at);
+  const day = (x) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
+  const now = new Date();
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (day(d) === day(now)) return 'Today';
+  if (day(d) === day(yesterday)) return 'Yesterday';
+  return new Intl.DateTimeFormat('en-GB', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  }).format(d);
+}
+
+function History({ act }) {
   const [events, setEvents] = useState(null);
-  const [connections, setConnections] = useState([]);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
     try {
-      const [e, c] = await Promise.all([api('GET', '/api/events?limit=200'), api('GET', '/api/connections')]);
-      setEvents(e.data);
-      setConnections(c.data);
+      setEvents((await api('GET', '/api/events?limit=200')).data);
     } catch (err) {
       setError(err.message);
     }
   }, []);
 
-  const disconnect = async (connection) => {
-    if (!confirm(`Disconnect ${connection.clientName}? It will need your permission again to reconnect.`)) return;
-    await act('DELETE', `/api/connections/${connection.clientId}`, undefined, `Disconnected ${connection.clientName}`);
-    load();
-  };
   useEffect(() => {
     load();
   }, [load]);
@@ -701,54 +1698,1105 @@ function History({ act, onLogout }) {
     else batches.push({ batchId: e.batchId, at: e.at, actor: e.actor, undoneAt: e.undoneAt, events: [e] });
   }
 
+  // Then one group per day.
+  const days = [];
+  for (const b of batches) {
+    const label = dayLabel(b.at);
+    if (days.at(-1)?.label === label) days.at(-1).batches.push(b);
+    else days.push({ label, batches: [b] });
+  }
+
   return html`<main class="history">
     <h2>History</h2>
     <p class="hint">Every change, newest first, and who made it. Undo works while nothing in it has changed since.</p>
-    <ol class="events">
-      ${batches.map((b) => {
-        const summaries = [...new Set(b.events.map((e) => e.summary))].reverse();
-        return html`<li class=${b.undoneAt ? 'undone' : ''}>
-          <div class="event-head">
-            <span class=${`actor ${b.actor}`}>${b.actor}</span>
-            <time>${timeFormat.format(new Date(b.at))}</time>
-            ${b.undoneAt
-              ? html`<span class="badge">undone</span>`
-              : html`<button
-                  class="link"
-                  onClick=${async () => {
-                    await act('POST', `/api/batches/${b.batchId}/undo`, undefined, 'Undone');
-                    load();
-                  }}
-                >
-                  Undo
-                </button>`}
-          </div>
-          <ul>
-            ${summaries.slice(0, 5).map((s) => html`<li>${s}</li>`)}
-            ${summaries.length > 5 && html`<li class="more">…and ${summaries.length - 5} more</li>`}
-          </ul>
-        </li>`;
-      })}
-    </ol>
+    ${days.map(
+      (d) => html`<h3 class="day">${d.label}</h3>
+        <ol class="events">
+          ${d.batches.map((b) => {
+            const summaries = [...new Set(b.events.map((e) => e.summary))].reverse();
+            return html`<li class=${`${b.undoneAt ? 'undone' : ''} by-${b.actor}`}>
+              <div class="event-head">
+                <span class=${`actor ${b.actor}`}>
+                  ${(b.actor === 'mcp' || b.actor === 'ai') && html`<${Icon} name="claude" size=${11} />`}
+                  ${ACTOR_LABELS[b.actor] ?? b.actor}
+                </span>
+                <time datetime=${b.at}>${clockFormat.format(new Date(b.at))}</time>
+                ${b.undoneAt
+                  ? html`<span class="badge">Undone</span>`
+                  : html`<button
+                      class="undo"
+                      onClick=${async () => {
+                        await act('POST', `/api/batches/${b.batchId}/undo`, undefined, 'Undone');
+                        load();
+                      }}
+                    >
+                      Undo
+                    </button>`}
+              </div>
+              <ul>
+                ${summaries.slice(0, 5).map((s) => html`<li>${s}</li>`)}
+                ${summaries.length > 5 && html`<li class="more">…and ${summaries.length - 5} more</li>`}
+              </ul>
+            </li>`;
+          })}
+        </ol>`,
+    )}
+    ${batches.length === 0 && html`<p class="empty">Nothing yet. Changes will show here as you make them.</p>`}
+  </main>`;
+}
 
-    <section class="connections">
-      <h2>Connected apps</h2>
-      <p class="hint">Apps like Claude that you've allowed to read and change your tasks. Their changes show above as "mcp".</p>
-      ${connections.length === 0
-        ? html`<p class="empty">None yet.</p>`
-        : html`<ul>
-            ${connections.map(
-              (c) => html`<li>
-                <strong>${c.clientName}</strong>
-                <span class="when">since ${dayFormat.format(new Date(c.connectedAt))}</span>
-                <button class="danger" onClick=${() => disconnect(c)}>Disconnect</button>
+// ---- Shared bits for setup and settings ------------------------------------------
+
+const isLocalHost = (hostname) => ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+
+/** A read-only value with a Copy button. */
+function CopyField({ value, label }) {
+  const [copied, setCopied] = useState('');
+  const input = useRef(null);
+  const timer = useRef(0);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied('Copied ✓');
+    } catch {
+      // Clipboard needs https; select it so a long-press or Ctrl+C works.
+      input.current?.select();
+      setCopied('Selected');
+    }
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(''), 2500);
+  };
+  return html`<div class="copy-field">
+    <input ref=${input} type="text" readonly value=${value} aria-label=${label} onFocus=${(e) => e.target.select()} />
+    <button type="button" class=${copied ? 'copied' : ''} onClick=${copy}>${copied || 'Copy'}</button>
+  </div>`;
+}
+
+/** New password, typed twice, with live checks. */
+function NewPasswordFields({ password, setPassword, again, setAgain, autofocus }) {
+  const [show, setShow] = useState(false);
+  const long = password.length >= 10;
+  const same = again.length > 0 && again === password;
+  return html`
+    <label for="new-password">New password</label>
+    <div class="password-row">
+      <input
+        id="new-password"
+        type=${show ? 'text' : 'password'}
+        autocomplete="new-password"
+        value=${password}
+        onInput=${(e) => setPassword(e.target.value)}
+        autofocus=${autofocus}
+      />
+      <button type="button" class="link" onClick=${() => setShow(!show)}>${show ? 'Hide' : 'Show'}</button>
+    </div>
+    <label for="new-password-again">Type it again</label>
+    <input
+      id="new-password-again"
+      type=${show ? 'text' : 'password'}
+      autocomplete="new-password"
+      value=${again}
+      onInput=${(e) => setAgain(e.target.value)}
+    />
+    <ul class="checks">
+      <li class=${long ? 'ok' : ''}>At least 10 characters</li>
+      <li class=${same ? 'ok' : ''}>Both the same</li>
+    </ul>
+  `;
+}
+
+function addressWarning(address) {
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    return '';
+  }
+  if (isLocalHost(url.hostname)) {
+    return "This is your own computer: fine for trying things out. The Claude app can't reach it until it's on your server, but Claude Code on this computer can.";
+  }
+  if (url.protocol === 'http:') {
+    return "This address isn't secure (it starts with http://), and Claude only connects over https://. Check Caddy is set up, then open the https:// address instead.";
+  }
+  return '';
+}
+
+/** Shows the address and lets you confirm or change it. */
+function AddressEditor({ settings, onSaved, setup }) {
+  const current = settings.publicUrl ?? location.origin;
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(current);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const save = async (publicUrl) => {
+    // Trying it out on this computer: don't pin a local address, or the real one won't work once it's on a server.
+    if (setup && !settings.publicUrl && publicUrl === location.origin && isLocalHost(location.hostname)) {
+      onSaved(settings);
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const { data } = await api('PATCH', '/api/settings', { publicUrl });
+      setEditing(false);
+      onSaved(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (settings.publicUrlLocked) {
+    return html`<p class="address">${settings.publicUrl}</p>
+      <p class="hint">Fixed by <code>LATERBASE_PUBLIC_URL</code> in the server's settings.</p>
+      ${setup && html`<button class="primary wide" onClick=${() => onSaved(settings)}>Continue</button>`}`;
+  }
+
+  if (editing) {
+    const warning = addressWarning(value);
+    return html`<form
+      class="stack"
+      onSubmit=${(e) => {
+        e.preventDefault();
+        save(value);
+      }}
+    >
+      <input type="url" aria-label="Web address" value=${value} onInput=${(e) => setValue(e.target.value)} autofocus />
+      ${warning && html`<p class="callout">${warning}</p>`}
+      <div class="row">
+        <button class="primary" disabled=${busy || !value.trim()}>Save</button>
+        <button type="button" onClick=${() => setEditing(false)}>Cancel</button>
+      </div>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+    </form>`;
+  }
+
+  const warning = addressWarning(current);
+  const askToConfirm = !setup && !settings.publicUrl && !isLocalHost(location.hostname);
+  return html`<p class="address">${current}</p>
+    ${warning && html`<p class="callout">${warning}</p>`}
+    ${askToConfirm && html`<p class="hint">Not confirmed yet, so it's worked out from each visit. Confirming it is safer.</p>`}
+    <div class="row">
+      ${(setup || askToConfirm) &&
+      html`<button class="primary" disabled=${busy} onClick=${() => save(current)}>
+        ${setup ? "Yes, that's right" : 'Confirm it'}
+      </button>`}
+      <button onClick=${() => setEditing(true)}>Change it</button>
+    </div>
+    ${error && html`<p class="error" role="alert">${error}</p>`}`;
+}
+
+/** How many tasks an import will add, leaving out finished ones if asked. */
+function countParsed(tasks, skipDone) {
+  return tasks.reduce((n, t) => (t.done && skipDone ? n : n + 1 + countParsed(t.subtasks ?? [], skipDone)), 0);
+}
+
+const LIST_EXAMPLE = `Garden
+* Shed roof
+    * Buy felt
+* Plant bulbs (done)
+Kitchen
+* Fit new tap`;
+
+const AI_LIST_EXAMPLE = `Paste it however it's written. For example:
+
+Garden – shed roof (buy felt first!), plant bulbs ✓
+Kitchen: fit new tap
+1. Renew the house insurance
+2. Book the MOT`;
+
+let draftKeys = 0;
+const nextKey = () => `k${++draftKeys}`;
+/** Put the cursor in a row just added, once it's on screen. */
+const focusRow = (key) => requestAnimationFrame(() => document.querySelector(`[data-key="${key}"]`)?.focus());
+
+/**
+ * The editable preview of a list that's been read: the Inbox first, then each
+ * project. Every row gets a key so typing keeps focus in the right box.
+ */
+function toDraft(list) {
+  const task = (t) => ({
+    key: nextKey(),
+    title: t.title,
+    done: t.done,
+    notedOn: t.notedOn ?? null,
+    subtasks: (t.subtasks ?? []).map((s) => ({ key: nextKey(), title: s.title, done: s.done })),
+  });
+  return [
+    { key: 'inbox', inbox: true, name: 'Inbox', deferred: false, tasks: list.inbox.map(task) },
+    ...list.projects.map((p) => ({ key: nextKey(), name: p.name, deferred: p.deferred, tasks: p.tasks.map(task) })),
+  ];
+}
+
+/** Back to the shape the server imports, leaving out rows with no title. */
+function fromDraft(groups) {
+  const tasks = (ts) =>
+    ts
+      .filter((t) => t.title.trim())
+      .map((t) => ({
+        title: t.title.trim(),
+        done: t.done,
+        notedOn: t.notedOn,
+        subtasks: t.subtasks.filter((s) => s.title.trim()).map((s) => ({ title: s.title.trim(), done: s.done })),
+      }));
+  const [inbox, ...projects] = groups;
+  return {
+    inbox: tasks(inbox.tasks),
+    projects: projects.map((p) => ({ name: p.name.trim(), deferred: p.deferred, tasks: tasks(p.tasks) })),
+  };
+}
+
+/**
+ * Paste a list, check what was read, import it. Claude reads any format when
+ * the server has a key (`ai`); otherwise the format rules do. Either way the
+ * result is an editable preview, and nothing is added until Import.
+ */
+function ImportList({ ai, onImported, continueLabel, onContinue }) {
+  const [text, setText] = useState('');
+  const [skipDone, setSkipDone] = useState(true);
+  const [review, setReview] = useState(null);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const run = async (fn) => {
+    setBusy(true);
+    setError('');
+    try {
+      await fn();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const read = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const { data } = await api('POST', '/api/import/read', { text });
+      setReview({ groups: toDraft(data.list), readBy: data.readBy, notice: data.notice });
+    });
+  };
+
+  if (result) {
+    return html`<div class="success">
+      <p>
+        <strong>✓ Added ${result.tasks} ${result.tasks === 1 ? 'task' : 'tasks'}</strong>
+        ${result.projects > 0 && html` in ${result.projects} ${result.projects === 1 ? 'project' : 'projects'}`}.
+      </p>
+      <p class="hint">Changed your mind? You can undo the whole import from History.</p>
+      ${onContinue
+        ? html`<button class="primary wide" onClick=${onContinue}>${continueLabel}</button>`
+        : html`<button
+            onClick=${() => {
+              setResult(null);
+              setReview(null);
+              setText('');
+            }}
+          >
+            Import another list
+          </button>`}
+    </div>`;
+  }
+
+  if (review) {
+    return html`<${ListReview}
+      review=${review}
+      setReview=${setReview}
+      skipDone=${skipDone}
+      setSkipDone=${setSkipDone}
+      busy=${busy}
+      error=${error}
+      onBack=${() => {
+        setReview(null);
+        setError('');
+      }}
+      onImport=${(list) =>
+        run(async () => {
+          setResult((await api('POST', '/api/import', { list, skipDone })).data);
+          onImported?.();
+        })}
+    />`;
+  }
+
+  return html`<form class="stack" onSubmit=${read}>
+    <textarea
+      rows="9"
+      class="list-input"
+      aria-label="Your list"
+      placeholder=${ai ? AI_LIST_EXAMPLE : LIST_EXAMPLE}
+      value=${text}
+      onInput=${(e) => setText(e.target.value)}
+    ></textarea>
+    ${ai
+      ? html`<p class="hint ai-note">
+          <${Icon} name="claude" size=${14} />
+          <span>Any format works: Claude reads it and shows you what it found. You can change anything before it's added.</span>
+        </p>`
+      : html`<details class="how-it-reads">
+          <summary>How it reads your list</summary>
+          <ul>
+            <li>Each bullet (<code>*</code>, <code>-</code> or <code>+</code>) is a task. Indented bullets are sub-tasks.</li>
+            <li>A line without a bullet starts a project.</li>
+            <li>Bullets under a date like <code>02/03/26</code>, or at the very top, go in your Inbox.</li>
+            <li><code>(done)</code> at the end, or <code>[x]</code>, marks a task as done.</li>
+            <li>A project with just <code>Defer</code> under it is put aside for later.</li>
+            <li>You'll see what it found, and can fix it, before anything is added.</li>
+          </ul>
+        </details>`}
+    <button class="primary" disabled=${busy || !text.trim()}>
+      ${busy ? (ai ? 'Claude is reading it…' : 'Reading…') : ai ? 'Read my list' : 'Preview'}
+    </button>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </form>`;
+}
+
+/** The editable preview: rename, move, tick, remove or add before importing. */
+function ListReview({ review, setReview, skipDone, setSkipDone, busy, error, onBack, onImport }) {
+  const { groups, readBy, notice } = review;
+  /** Change a copy of the draft. */
+  const edit = (fn) =>
+    setReview((r) => {
+      const next = structuredClone(r.groups);
+      fn(next);
+      return { ...r, groups: next };
+    });
+
+  const list = fromDraft(groups);
+  const inboxCount = countParsed(list.inbox, skipDone);
+  const total = inboxCount + list.projects.reduce((n, p) => n + countParsed(p.tasks, skipDone), 0);
+  const unnamed = groups.some((g) => !g.inbox && !g.name.trim());
+  const projectCount = list.projects.length;
+
+  const row = (item, { gi, ti, si }) => {
+    const sub = si !== undefined;
+    const target = (d) => (sub ? d[gi].tasks[ti].subtasks[si] : d[gi].tasks[ti]);
+    const label = item.title.trim() || 'this task';
+    return html`<div class=${`draft-row ${item.done ? 'done' : ''} ${item.done && skipDone ? 'left-out' : ''}`}>
+      <input
+        type="checkbox"
+        class="draft-done"
+        checked=${item.done}
+        aria-label=${`${label} is already done`}
+        title="Already done"
+        onChange=${(e) => edit((d) => (target(d).done = e.target.checked))}
+      />
+      <input
+        type="text"
+        class="draft-title"
+        value=${item.title}
+        aria-label=${sub ? 'Sub-task' : 'Task'}
+        placeholder=${sub ? 'Sub-task' : 'Task'}
+        data-key=${item.key}
+        onInput=${(e) => edit((d) => (target(d).title = e.target.value))}
+      />
+      ${!sub &&
+      groups.length > 1 &&
+      html`<select
+        class="draft-move"
+        aria-label=${`Move ${label} to`}
+        value=""
+        onChange=${(e) => {
+          const to = e.target.value;
+          edit((d) => {
+            const [moved] = d[gi].tasks.splice(ti, 1);
+            d.find((g) => g.key === to).tasks.push(moved);
+          });
+        }}
+      >
+        <option value="" disabled>Move…</option>
+        ${groups
+          .filter((o) => o.key !== groups[gi].key)
+          .map((o) => html`<option value=${o.key}>${o.inbox ? 'Inbox' : o.name.trim() || 'Unnamed project'}</option>`)}
+      </select>`}
+      <button
+        type="button"
+        class="icon"
+        aria-label=${`Remove ${label}`}
+        onClick=${() => edit((d) => (sub ? d[gi].tasks[ti].subtasks.splice(si, 1) : d[gi].tasks.splice(ti, 1)))}
+      >
+        <${Icon} name="close" size=${16} />
+      </button>
+    </div>`;
+  };
+
+  return html`<div class="stack review">
+    <div class="review-head">
+      <p>
+        <strong>${total} ${total === 1 ? 'task' : 'tasks'}</strong>${projectCount > 0 &&
+        ` in ${projectCount} ${projectCount === 1 ? 'project' : 'projects'}`}${inboxCount > 0 &&
+        `, ${inboxCount} in your Inbox`}.
+      </p>
+      ${readBy === 'claude'
+        ? html`<span class="read-by claude"><${Icon} name="claude" size=${11} />Read by Claude</span>`
+        : html`<span class="read-by">Read by format rules</span>`}
+    </div>
+    <p class="hint">
+      Check it over: fix anything that's wrong, move tasks, or remove what you don't want. Nothing is added until you
+      press Import.
+    </p>
+    ${notice && html`<p class="callout">${notice}</p>`}
+
+    <div class="draft">
+      ${groups.map(
+        (g, gi) => html`<section key=${g.key} class=${`draft-group ${g.inbox ? 'inbox' : ''} ${g.deferred ? 'deferred' : ''}`}>
+          <div class="draft-head">
+            ${g.inbox
+              ? html`<h4><span class="dot" aria-hidden="true"></span>Inbox</h4>`
+              : html`<input
+                    type="text"
+                    class="draft-name"
+                    value=${g.name}
+                    aria-label="Project name"
+                    placeholder="Project name"
+                    data-key=${g.key}
+                    onInput=${(e) => edit((d) => (d[gi].name = e.target.value))}
+                  />
+                  <label class="draft-deferred">
+                    <input
+                      type="checkbox"
+                      checked=${g.deferred}
+                      onChange=${(e) => edit((d) => (d[gi].deferred = e.target.checked))}
+                    />
+                    Deferred
+                  </label>
+                  <button
+                    type="button"
+                    class="icon"
+                    aria-label=${`Remove project ${g.name.trim() || ''} and its tasks`}
+                    onClick=${() => edit((d) => d.splice(gi, 1))}
+                  >
+                    <${Icon} name="close" size=${16} />
+                  </button>`}
+          </div>
+          ${g.tasks.length > 0 &&
+          html`<ul class="draft-tasks">
+            ${g.tasks.map(
+              (t, ti) => html`<li key=${t.key}>
+                ${row(t, { gi, ti })}
+                ${t.subtasks.length > 0 &&
+                html`<ul class="draft-subtasks">
+                  ${t.subtasks.map((s, si) => html`<li key=${s.key}>${row(s, { gi, ti, si })}</li>`)}
+                </ul>`}
               </li>`,
             )}
           </ul>`}
+          <button
+            type="button"
+            class="link draft-add"
+            onClick=${() => {
+              const key = nextKey();
+              edit((d) => d[gi].tasks.push({ key, title: '', done: false, notedOn: null, subtasks: [] }));
+              focusRow(key);
+            }}
+          >
+            <${Icon} name="plus" size=${14} />Add a task
+          </button>
+        </section>`,
+      )}
+      <button
+        type="button"
+        class="add-project"
+        onClick=${() => {
+          const key = nextKey();
+          edit((d) => d.push({ key, name: '', deferred: false, tasks: [] }));
+          focusRow(key);
+        }}
+      >
+        <${Icon} name="plus" size=${14} />New project
+      </button>
+    </div>
+
+    <label class="toggle-row">
+      <input type="checkbox" checked=${skipDone} onChange=${(e) => setSkipDone(e.target.checked)} />
+      Leave out things already marked done
+    </label>
+    ${unnamed && html`<p class="error">Give every project a name, or remove it.</p>`}
+    <div class="row">
+      <button class="primary" disabled=${busy || total === 0 || unnamed} onClick=${() => onImport(list)}>
+        ${busy ? 'Importing…' : `Import ${total} ${total === 1 ? 'task' : 'tasks'}`}
+      </button>
+      <button disabled=${busy} onClick=${onBack}>Back to the text</button>
+    </div>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </div>`;
+}
+
+/** The connector address and how to add it to Claude. */
+function ConnectClaude({ settings }) {
+  const url = settings.mcpUrl;
+  const host = new URL(url);
+  const local = isLocalHost(host.hostname);
+  const [how, setHow] = useState(local ? 'code' : 'app');
+  const insecure = host.protocol === 'http:' && !local;
+  return html`<div class="stack">
+    <p class="label">Your Laterbase's address for Claude</p>
+    <${CopyField} value=${url} label="Address for Claude" />
+    <div class="seg" role="tablist" aria-label="Where you use Claude">
+      <button role="tab" aria-selected=${how === 'app'} class=${how === 'app' ? 'on' : ''} onClick=${() => setHow('app')}>
+        Claude app
+      </button>
+      <button role="tab" aria-selected=${how === 'code'} class=${how === 'code' ? 'on' : ''} onClick=${() => setHow('code')}>
+        Claude Code
+      </button>
+    </div>
+    ${how === 'app'
+      ? html`
+          ${local &&
+          html`<p class="callout">
+            The Claude app can only reach your Laterbase once it's on your server, so connect it from there. Claude Code
+            on this computer works now.
+          </p>`}
+          ${insecure &&
+          html`<p class="callout">Claude needs an https:// address. Set up Caddy first, then open the https:// address.</p>`}
+          <ol class="how">
+            <li>In Claude (claude.ai or the desktop app), open <strong>Settings → Connectors</strong>.</li>
+            <li>Choose <strong>Add custom connector</strong>.</li>
+            <li>Name it <strong>Laterbase</strong> and paste the address above.</li>
+            <li>Click <strong>Connect</strong>. A Laterbase page opens: choose <strong>Allow</strong>.</li>
+          </ol>
+          <p class="hint">It then works in Claude on your phone too. Try asking “What's on my laterbase?”</p>
+        `
+      : html`
+          <ol class="how">
+            <li>Run this in a terminal:</li>
+          </ol>
+          <${CopyField} value=${`claude mcp add --transport http laterbase ${url}`} label="Command for Claude Code" />
+          <ol class="how" start="2">
+            <li>In Claude Code, type <code>/mcp</code>, pick <strong>laterbase</strong> and sign in.</li>
+          </ol>
+        `}
+  </div>`;
+}
+
+/** Apps connected through OAuth, optionally checking for new ones every few seconds. */
+function Connections({ watch }) {
+  const [connections, setConnections] = useState(null);
+  const load = useCallback(async () => {
+    try {
+      setConnections((await api('GET', '/api/connections')).data);
+    } catch {
+      // Keep what we had; the next check may work.
+    }
+  }, []);
+  useEffect(() => {
+    load();
+    if (!watch) return;
+    const timer = setInterval(load, 3000);
+    return () => clearInterval(timer);
+  }, [load, watch]);
+
+  const disconnect = async (c) => {
+    if (!confirm(`Disconnect ${c.clientName}? It will need your permission again to reconnect.`)) return;
+    await api('DELETE', `/api/connections/${c.clientId}`).catch(() => {});
+    load();
+  };
+
+  if (!connections) return null;
+  if (watch) {
+    return connections.length
+      ? html`<p class="status ok">✓ ${connections.map((c) => c.clientName).join(', ')} connected</p>`
+      : html`<p class="status waiting"><span class="pulse" aria-hidden="true"></span>Waiting for Claude to connect…</p>`;
+  }
+  return html`<div class="connections">
+    <h4>Connected apps</h4>
+    ${connections.length === 0
+      ? html`<p class="empty">None yet.</p>`
+      : html`<ul>
+          ${connections.map(
+            (c) => html`<li>
+              <strong>${c.clientName}</strong>
+              <span class="when">since ${dayFormat.format(new Date(c.connectedAt))}</span>
+              <button class="danger" onClick=${() => disconnect(c)}>Disconnect</button>
+            </li>`,
+          )}
+        </ul>`}
+  </div>`;
+}
+
+function useSettings() {
+  const [settings, setSettings] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    api('GET', '/api/settings').then(
+      (r) => setSettings(r.data),
+      (err) => setError(err.message),
+    );
+  }, []);
+  return { settings, setSettings, error };
+}
+
+// ---- Setup (first run) -------------------------------------------------------------
+
+const SETUP_STEPS = [
+  { id: 'code', label: 'Code' },
+  { id: 'password', label: 'Password' },
+  { id: 'address', label: 'Address' },
+  { id: 'list', label: 'Your list' },
+  { id: 'claude', label: 'Claude' },
+];
+
+function Setup({ session, onDone }) {
+  const [step, setStep] = useState(session.setupNeeded ? 'code' : 'address');
+  const [code, setCode] = useState('');
+  const index = SETUP_STEPS.findIndex((s) => s.id === step);
+  const next = () => {
+    setStep(SETUP_STEPS[index + 1].id);
+    window.scrollTo(0, 0);
+  };
+  const finish = async () => {
+    await api('PATCH', '/api/settings', { setupComplete: true }).catch(() => {});
+    onDone();
+  };
+
+  return html`<main class="setup">
+    <p class="wordmark"><span class="the">The</span><span>Laterbase<span class="dot">.</span></span></p>
+    <ol class="progress" aria-label="Setup steps">
+      ${SETUP_STEPS.map(
+        (s, i) => html`<li class=${i < index ? 'done' : i === index ? 'on' : ''} aria-current=${i === index ? 'step' : undefined}>
+          <span>${s.label}</span>
+        </li>`,
+      )}
+    </ol>
+    <div class="setup-card">
+      ${step === 'code' && html`<${CodeStep} code=${code} setCode=${setCode} onNext=${next} />`}
+      ${step === 'password' && html`<${PasswordStep} code=${code} onNext=${next} onBack=${() => setStep('code')} />`}
+      ${step === 'address' && html`<${AddressStep} onNext=${next} />`}
+      ${step === 'list' && html`<${ListStep} onNext=${next} />`}
+      ${step === 'claude' && html`<${ClaudeStep} onFinish=${finish} />`}
+    </div>
+  </main>`;
+}
+
+function CodeStep({ code, setCode, onNext }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const local = isLocalHost(location.hostname);
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('POST', '/api/setup/check', { code });
+      onNext();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<form class="stack" onSubmit=${submit}>
+    <h1>Welcome to your Laterbase<span class="accent">.</span></h1>
+    <p class="lead">
+      Five quick steps and you're in. First, a check that it's really you: the server shows a one-time setup code when
+      it starts.
+    </p>
+    <div class="where">
+      ${local
+        ? html`<p>Look in the terminal where you started the Laterbase.</p>`
+        : html`<p>On your server, in the Laterbase folder, run:</p>
+            <${CopyField} value="docker compose logs laterbase" label="Command that shows the setup code" />`}
+    </div>
+    <label class="label" for="setup-code">Setup code</label>
+    <input
+      id="setup-code"
+      class="code-input"
+      type="text"
+      autocomplete="one-time-code"
+      autocapitalize="characters"
+      spellcheck="false"
+      placeholder="ABCD-EFGH"
+      value=${code}
+      onInput=${(e) => setCode(e.target.value)}
+      autofocus
+    />
+    <button class="primary wide" disabled=${busy || !code.trim()}>${busy ? 'Checking…' : 'Continue'}</button>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </form>`;
+}
+
+function PasswordStep({ code, onNext, onBack }) {
+  const [password, setPassword] = useState('');
+  const [again, setAgain] = useState('');
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const ready = password.length >= 10 && password === again;
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api('POST', '/api/setup', { code, password });
+      onNext();
+    } catch (err) {
+      setError(err);
+      setBusy(false);
+    }
+  };
+  return html`<form class="stack" onSubmit=${submit}>
+    <h1>Choose a password</h1>
+    <p class="lead">
+      You'll use it to sign in on your phone and computer, and to let Claude in. A short sentence works well: easy to
+      remember, hard to guess.
+    </p>
+    <input type="text" name="username" autocomplete="username" value="laterbase" hidden />
+    <${NewPasswordFields} password=${password} setPassword=${setPassword} again=${again} setAgain=${setAgain} autofocus />
+    <button class="primary wide" disabled=${busy || !ready}>${busy ? 'Saving…' : 'Set password'}</button>
+    <p class="hint">Tip: let your browser or password manager save it.</p>
+    ${error &&
+    html`<p class="error" role="alert">
+      ${error.message}
+      ${error.status === 401 && html` <button type="button" class="link" onClick=${onBack}>Enter the code again</button>`}
+    </p>`}
+  </form>`;
+}
+
+function AddressStep({ onNext }) {
+  const { settings, error } = useSettings();
+  if (error) return html`<p class="error">${error}</p>`;
+  if (!settings) return html`<p class="loading">Loading…</p>`;
+  return html`<div class="stack">
+    <h1>Is this your address?</h1>
+    <p class="lead">
+      You're signed in. This is the web address of your Laterbase: Claude uses it to connect, so it should be the one
+      you'll always use.
+    </p>
+    <${AddressEditor} settings=${settings} onSaved=${onNext} setup />
+  </div>`;
+}
+
+function ListStep({ onNext }) {
+  const [imported, setImported] = useState(false);
+  const { settings } = useSettings();
+  return html`<div class="stack">
+    <h1>Bring your list over</h1>
+    <p class="lead">
+      Paste your old to-do list from Obsidian, Notes or anywhere else, and it'll be sorted into projects for you. You
+      can also do this later in Settings.
+    </p>
+    <${ImportList} ai=${settings?.aiImport} continueLabel="Continue" onContinue=${onNext} onImported=${() => setImported(true)} />
+    ${!imported && html`<button class="link skip" onClick=${onNext}>Skip this step →</button>`}
+  </div>`;
+}
+
+function ClaudeStep({ onFinish }) {
+  const { settings, error } = useSettings();
+  const [busy, setBusy] = useState(false);
+  if (error) return html`<p class="error">${error}</p>`;
+  if (!settings) return html`<p class="loading">Loading…</p>`;
+  return html`<div class="stack">
+    <h1>Connect Claude</h1>
+    <p class="lead">
+      Optional, but it's where your Laterbase gets clever: Claude can add tasks for you, tidy your Inbox and run a
+      weekly review with you.
+    </p>
+    <${ConnectClaude} settings=${settings} />
+    <${Connections} watch />
+    <button
+      class="primary wide"
+      disabled=${busy}
+      onClick=${() => {
+        setBusy(true);
+        onFinish();
+      }}
+    >
+      Finish
+    </button>
+    <p class="hint center">Not now? You can connect Claude any time from Settings.</p>
+  </div>`;
+}
+
+// ---- Settings ----------------------------------------------------------------------
+
+const SETTINGS_SECTIONS = [
+  ['claude', 'Claude'],
+  ['import', 'Import'],
+  ['ai', 'AI help'],
+  ['password', 'Password'],
+  ['address', 'Address'],
+  ['tokens', 'Tokens'],
+  ['backup', 'Backup'],
+];
+
+function SettingsPage({ onLogout, onChanged }) {
+  const { settings, setSettings, error } = useSettings();
+  if (error) return html`<main class="settings"><p class="error">${error}</p></main>`;
+  if (!settings) return html`<main class="settings"><p class="loading">Loading…</p></main>`;
+  const head = (icon, title) => html`<div class="card-head">
+    <span class="tile"><${Icon} name=${icon} /></span>
+    <h3>${title}</h3>
+  </div>`;
+  return html`<main class="settings">
+    <h2>Settings</h2>
+    <p class="hint">How this Laterbase connects, signs in and keeps your tasks safe.</p>
+    <nav class="jump" aria-label="Settings sections">
+      ${SETTINGS_SECTIONS.map(([id, label]) => html`<a href=${`#settings-${id}`} class=${id}>${label}</a>`)}
+    </nav>
+
+    <section class="card claude" id="settings-claude">
+      ${head('claude', 'Connect Claude')}
+      <${ConnectClaude} settings=${settings} />
+      <${Connections} />
+    </section>
+
+    <section class="card" id="settings-import">
+      ${head('import', 'Bring in a list')}
+      <p class="hint">
+        Paste a list from Obsidian, Notes or anywhere${settings.aiImport ? ', in any format' : ''}. You'll check it
+        before anything is added, and projects you already have are reused.
+        ${!settings.aiImport &&
+        settings.ai.available &&
+        html` To paste any format, add a Claude API key under <a href="#settings-ai">AI help</a>.`}
+      </p>
+      <${ImportList} ai=${settings.aiImport} onImported=${onChanged} />
+    </section>
+
+    ${settings.ai.available &&
+    html`<section class="card ai" id="settings-ai">
+      ${head('claude', 'AI help')}
+      <${AiKey} settings=${settings} onSaved=${setSettings} />
+    </section>`}
+
+    <section class="card" id="settings-password">
+      ${head('lock', 'Password')}
+      <${ChangePassword} />
+    </section>
+
+    <section class="card" id="settings-address">
+      ${head('globe', 'Web address')}
+      <${AddressEditor} settings=${settings} onSaved=${setSettings} />
+    </section>
+
+    <section class="card" id="settings-tokens">
+      ${head('key', 'API tokens')}
+      <${Tokens} settings=${settings} />
+    </section>
+
+    <section class="card" id="settings-backup">
+      ${head('database', 'Backup')}
+      <p class="hint">
+        Download a copy of all your tasks and their history. It's a standard SQLite file, so any database tool can open
+        it.
+      </p>
+      <a class="button dark" href="/api/backup" download><${Icon} name="import" />Download a backup</a>
     </section>
 
     <button class="sign-out" onClick=${onLogout}>Sign out of this device</button>
   </main>`;
+}
+
+/** The Claude API key for the app's own AI. Claude checks it before it's saved; it's never shown again. */
+function AiKey({ settings, onSaved }) {
+  const { keySet, keyHint, keyLocked } = settings.ai;
+  const [editing, setEditing] = useState(false);
+  const [key, setKey] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const save = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      onSaved((await api('PUT', '/api/settings/ai-key', { key })).data);
+      setKey('');
+      setEditing(false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    if (!confirm('Remove the Claude API key? Lists will be read with the format rules again.')) return;
+    try {
+      onSaved((await api('DELETE', '/api/settings/ai-key')).data);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const about = html`<p class="hint">
+    With your own Claude API key, Claude can read a pasted list in any format. Whatever it reads is shown to you to
+    check and change first: nothing is added until you say so.
+  </p>`;
+
+  if (keyLocked) {
+    return html`${about}
+      <div class="key-status">
+        <span class="key-hint">${keyHint}</span>
+        <span class="status ok">✓ On</span>
+      </div>
+      <p class="hint">Set by <code>ANTHROPIC_API_KEY</code> in the server's settings.</p>`;
+  }
+
+  if (keySet && !editing) {
+    return html`${about}
+      <div class="key-status">
+        <span class="key-hint">${keyHint}</span>
+        <span class="status ok">✓ On</span>
+      </div>
+      <div class="row">
+        <button onClick=${() => setEditing(true)}>Replace key</button>
+        <button class="danger" onClick=${remove}>Remove</button>
+      </div>
+      ${error && html`<p class="error" role="alert">${error}</p>`}`;
+  }
+
+  return html`${about}
+    <form class="stack" onSubmit=${save}>
+      <label class="label" for="ai-key">Claude API key</label>
+      <input
+        id="ai-key"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="sk-ant-…"
+        value=${key}
+        onInput=${(e) => setKey(e.target.value)}
+        autofocus=${editing}
+      />
+      <p class="hint">
+        Make one at <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">platform.claude.com</a>.
+        It's kept on your server, never shown again here, and left out of downloaded backups. Reading a list costs a
+        fraction of a penny.
+      </p>
+      <div class="row">
+        <button class="primary" disabled=${busy || !key.trim()}>${busy ? 'Checking…' : 'Check and save'}</button>
+        ${editing && html`<button type="button" onClick=${() => setEditing(false)}>Cancel</button>`}
+      </div>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+    </form>`;
+}
+
+function ChangePassword() {
+  const [current, setCurrent] = useState('');
+  const [password, setPassword] = useState('');
+  const [again, setAgain] = useState('');
+  const [error, setError] = useState('');
+  const [done, setDone] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const ready = current && password.length >= 10 && password === again;
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!ready) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api('POST', '/api/password', { current, password });
+      setDone(true);
+      setCurrent('');
+      setPassword('');
+      setAgain('');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (done) {
+    return html`<div class="success">
+      <p><strong>✓ Password changed.</strong> Your other devices will ask you to sign in again.</p>
+      <p class="hint">If Claude was connected, reconnect it from "Connect Claude" above.</p>
+      <button onClick=${() => setDone(false)}>OK</button>
+    </div>`;
+  }
+  return html`<form class="stack" onSubmit=${submit}>
+    <input type="text" name="username" autocomplete="username" value="laterbase" hidden />
+    <label class="label" for="current-password">Current password</label>
+    <input
+      id="current-password"
+      type="password"
+      autocomplete="current-password"
+      value=${current}
+      onInput=${(e) => setCurrent(e.target.value)}
+    />
+    <${NewPasswordFields} password=${password} setPassword=${setPassword} again=${again} setAgain=${setAgain} />
+    <p class="hint">Changing it signs you out on your other devices and disconnects Claude, so you can reconnect fresh.</p>
+    <button class="primary" disabled=${busy || !ready}>${busy ? 'Changing…' : 'Change password'}</button>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </form>`;
+}
+
+function Tokens({ settings }) {
+  const [tokens, setTokens] = useState(null);
+  const [name, setName] = useState('');
+  const [made, setMade] = useState(null);
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    try {
+      setTokens((await api('GET', '/api/tokens')).data);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const create = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      setMade((await api('POST', '/api/tokens', { name })).data);
+      setName('');
+      load();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+  const revoke = async (t) => {
+    if (!confirm(`Revoke "${t.name}"? Anything using it will stop working.`)) return;
+    await api('DELETE', `/api/tokens/${t.id}`).catch((err) => setError(err.message));
+    load();
+  };
+
+  return html`<div class="stack">
+    <p class="hint">
+      For scripts, or for Claude Code without signing in. A token can read and change your tasks, but can't change
+      settings.
+    </p>
+    ${made &&
+    html`<div class="new-token">
+      <p><strong>Here's your new token.</strong> Copy it now: it won't be shown again.</p>
+      <${CopyField} value=${made.token} label="New API token" />
+      <p class="hint">To use it with Claude Code:</p>
+      <${CopyField}
+        value=${`claude mcp add --transport http laterbase ${settings.mcpUrl} --header "Authorization: Bearer ${made.token}"`}
+        label="Claude Code command with the token"
+      />
+      <button onClick=${() => setMade(null)}>Done</button>
+    </div>`}
+    ${tokens &&
+    tokens.length > 0 &&
+    html`<ul class="token-list">
+      ${tokens.map(
+        (t) => html`<li>
+          <strong>${t.name}</strong>
+          <span class="when">
+            ${`made ${dayFormat.format(new Date(t.createdAt))} · ${t.lastUsedAt ? `used ${dayFormat.format(new Date(t.lastUsedAt))}` : 'never used'}`}
+          </span>
+          <button class="danger" onClick=${() => revoke(t)}>Revoke</button>
+        </li>`,
+      )}
+    </ul>`}
+    <form class="inline-form" onSubmit=${create}>
+      <input
+        type="text"
+        placeholder="What's it for? e.g. Backup script"
+        aria-label="Token name"
+        value=${name}
+        onInput=${(e) => setName(e.target.value)}
+      />
+      <button class="primary" disabled=${!name.trim()}>Create</button>
+    </form>
+    ${settings.serverApiToken &&
+    html`<p class="hint">There's also a token set in the server's settings (<code>LATERBASE_API_TOKEN</code>).</p>`}
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </div>`;
 }
 
 // ---- Toast -----------------------------------------------------------------------

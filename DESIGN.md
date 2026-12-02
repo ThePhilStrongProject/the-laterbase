@@ -18,6 +18,45 @@ Guiding rule: **everything important works without AI.** AI makes capture and
 tidying faster; it never hides or silently changes anything. Every change is
 logged with who made it and can be undone.
 
+Second rule: **the app's AI only proposes.** Whatever it produces is shown as an
+editable preview first; nothing reaches the list until you've checked it and
+confirmed. Server-side, AI endpoints read and return; only the confirming
+request writes. (Claude connected over MCP is different: that's you asking it
+directly in a chat, and its changes land in History to undo.)
+
+- **API key**: the person's own Claude API key, pasted in Settings → AI help
+  (checked with Claude before saving, never sent back to the browser, left out
+  of downloaded backups) or set as `ANTHROPIC_API_KEY`, which wins.
+- **Add-task bar**: with a key, Enter has Claude read what was typed (title,
+  project from your list, due date, notes, sub-tasks; several tasks if you
+  listed several) and shows it as an editable card under the bar
+  (`POST /api/quick-add/read`). "Add" sends the checked tasks to
+  `POST /api/quick-add/confirm`, one undoable change; "Add as typed" uses the
+  plain #tag rules. Without a key, Enter adds straight away as before. The
+  separate "Add task" button, and the + on each list, open the full form.
+- **Tidy and Plan with Claude**: in a project's sheet, or a task's (for the
+  task and its steps). Tidy makes what's there clearer; Plan adds what's
+  missing, after an optional goal and up to three short questions (with likely
+  answers to tap; any can be skipped). Both can also rework existing tasks
+  where it clearly helps: rename or describe, merge duplicates, split a task
+  that's really several, move a task under another or lift a step out, and
+  remove tasks that are obsolete or already done (each removal with a reason).
+  Claude lists only what changes; everything else stays as it is. The server
+  checks every id (in scope, used once) and won't turn a task that still has
+  steps into a sub-task. The review shows each change labelled (New, Renamed,
+  Moved here, Merge into, Drop, Mark done), editable, with × or "Keep it" to
+  leave a task alone; "Apply" makes it all one undoable change
+  (`POST /api/ai/tidy`, `/api/ai/plan/questions`, `/api/ai/plan`, then
+  `/api/ai/apply`). Claude is told to be brief and plain, to never invent
+  facts, and to be conservative about removing anything.
+- **Tidy a draft**: in the new-task form, "Tidy with Claude" fills in a
+  clearer title, a short description and steps (`POST /api/ai/task`).
+- **Bring in a list**: paste a list in any format. With a key Claude reads
+  it (`POST /api/import/read`); without one, or if Claude can't, the fixed
+  format rules do. Either way you get the same editable preview (rename, move,
+  tick, remove or add tasks and projects), and `POST /api/import` with the
+  checked list is the only write.
+
 ## Shape
 
 One Node.js process, one SQLite file, deployed as a Docker container on a VPS
@@ -47,6 +86,20 @@ behind the existing Caddy server (`laterbase.pstrong.co.uk`).
   expected volume). All calls go through one module, so the provider is a config
   change, and with no API key the app still works without AI.
 
+## Look
+
+"Bench notebook": warm paper with a faint dot grid, near-black ink, one
+signal-orange accent, and violet for anything Claude did. Bricolage Grotesque
+for names and headings, Inter for reading, JetBrains Mono for counts, dates and
+labels. The three fonts are bundled in `public/fonts` (Latin only, SIL Open
+Font License), so the app makes no outside requests and works offline. Light
+and dark follow the device.
+
+Phones get one column with a top bar, and tasks open in a bottom sheet. From
+1100px wide there's a sidebar (views, every list with its open count, the
+"show done" toggle), project cards sit side by side, and a task opens in a
+panel beside the board so the board stays usable.
+
 ## Data model
 
 - **Project** — name, status `active | deferred | archived`, sort order.
@@ -67,22 +120,29 @@ same batch, so a single undo restores them all.
 - `node:sqlite` (built in) for storage.
 - Hono for HTTP, Zod for validation.
 - `node:test` for tests.
-- Later: `@modelcontextprotocol/sdk` (MCP), `@anthropic-ai/sdk` (AI module).
+- `@modelcontextprotocol/sdk` (MCP), `@anthropic-ai/sdk` (AI module, optional at runtime).
 
 ## Security
 
 - Public on the internet, single user.
-- Web app: password (scrypt-hashed, set with `npm run set-password`) and an
-  HttpOnly session cookie that lasts 90 days from last use. Failed sign-ins are
-  throttled per address. Changes made with the cookie must come from the
-  app's own origin. Strict Content-Security-Policy.
-- Scripts: optional bearer token (`LATERBASE_API_TOKEN`).
+- First run: the web app shows setup screens (password, address, importing
+  a list, connecting Claude). Until a password exists, setup needs a one-time
+  code printed in the server log, so nobody else can claim a fresh install
+  (new subdomains show up in public certificate logs within minutes).
+- Web app: password (scrypt-hashed; changed in Settings, or reset with
+  `set-password` on the server) and an HttpOnly session cookie that lasts 90
+  days from last use. Failed sign-ins and setup codes are throttled per
+  address. Changes made with the cookie must come from the app's own origin.
+  Strict Content-Security-Policy.
+- Scripts: API tokens made in Settings (only hashes stored, revocable), or an
+  optional fixed one in `LATERBASE_API_TOKEN`. Tokens can read and change
+  tasks but not settings, tokens or the password.
 - MCP: a minimal single-user OAuth 2.1 server built in: dynamic client
   registration, authorization code + PKCE (S256 only), 1-hour access tokens,
   rotating 90-day refresh tokens, only hashes stored. Consent needs the
-  password (or a signed-in browser). Apps can be disconnected from History;
-  a new password disconnects them all. `/mcp` also accepts the static API
-  token, for Claude Code on your own machine.
+  password (or a signed-in browser). Apps can be disconnected from Settings;
+  a new password disconnects them all. `/mcp` also accepts API tokens, for
+  Claude Code.
 
 ## Build order
 

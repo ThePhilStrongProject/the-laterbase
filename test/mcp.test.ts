@@ -6,6 +6,7 @@ import { AuthStore } from '../src/auth.ts';
 import { openDatabase } from '../src/db.ts';
 import { OAuthStore } from '../src/oauth.ts';
 import { TaskService } from '../src/service.ts';
+import { SettingsStore } from '../src/settings.ts';
 
 const TOKEN = 'static-token-0123456789';
 const PASSWORD = 'correct horse battery';
@@ -17,7 +18,7 @@ async function setup() {
   const auth = new AuthStore(db);
   await auth.setPassword(PASSWORD);
   const service = new TaskService(db);
-  const app = createApp({ service, auth, oauth: new OAuthStore(db), apiToken: TOKEN });
+  const app = createApp({ service, auth, oauth: new OAuthStore(db), settings: new SettingsStore(db), apiToken: TOKEN });
   const request = (path: string, init: RequestInit = {}) =>
     app.request(`${BASE}${path}`, { ...init, headers: { host: 'laterbase.test', ...(init.headers as object) } });
 

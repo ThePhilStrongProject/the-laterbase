@@ -1,7 +1,17 @@
 // Keeps the app shell available so the app opens even with a bad signal.
 // Pages and files: network first, cached copy if offline. The API is never cached.
-const CACHE = 'laterbase-shell-v2';
-const SHELL = ['/', '/app.js', '/styles.css', '/vendor/preact-htm.js', '/manifest.webmanifest', '/icons/icon.svg'];
+const CACHE = 'laterbase-shell-v3';
+const SHELL = [
+  '/',
+  '/app.js',
+  '/styles.css',
+  '/vendor/preact-htm.js',
+  '/manifest.webmanifest',
+  '/icons/icon.svg',
+  '/fonts/bricolage-grotesque.woff2',
+  '/fonts/inter.woff2',
+  '/fonts/jetbrains-mono.woff2',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));

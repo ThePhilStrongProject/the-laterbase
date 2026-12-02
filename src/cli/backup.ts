@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { backupTo } from '../db.ts';
 
 const usage = `Usage: npm run backup -- [options]
 
@@ -41,7 +42,7 @@ const target = join(dir, `laterbase-${stamp}.db`);
 
 const db = new DatabaseSync(dbPath, { readOnly: true });
 try {
-  db.prepare('VACUUM INTO ?').run(target);
+  backupTo(db, target);
 } finally {
   db.close();
 }

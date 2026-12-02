@@ -12,13 +12,16 @@ Needs Node.js 26 or newer (it runs the TypeScript directly; no build step).
 
 ```bash
 npm install
-cp .env.example .env    # adjust if needed
-npm run set-password    # the password for the web app
 npm start
 ```
 
-Then open http://localhost:8787 and sign in. On a phone, use the browser's
-"Add to Home Screen" to install it as an app.
+Then open http://localhost:8787. The first time, setup screens walk you
+through choosing a password (after entering the one-time code printed in the
+terminal), importing your old list and connecting Claude. On a phone, use the
+browser's "Add to Home Screen" to install it as an app.
+
+Settings can also come from a `.env` file (see `.env.example`), and
+`npm run set-password` resets a forgotten password.
 
 To put it on a server (Docker behind Caddy), follow [DEPLOY.md](DEPLOY.md).
 `npm run backup` writes a safe copy of the database to `data/backups/` and
@@ -33,8 +36,11 @@ keeps the newest 30.
 - **Inbox items** have a "Move…" menu for filing them quickly.
 - **Every change can be undone**: from the pop-up straight after, or from the
   History tab, which also shows who made each change (you, a script, Claude).
-- Signing in keeps you signed in for 90 days from your last visit. Setting a
-  new password with `npm run set-password` signs every device out.
+- **Settings** tab: connect Claude and disconnect apps, import another list,
+  change your password, check the web address, make API tokens for scripts,
+  and download a backup.
+- Signing in keeps you signed in for 90 days from your last visit. A new
+  password signs every other device out.
 
 ## Connect Claude (MCP)
 
@@ -42,10 +48,12 @@ The MCP endpoint is `/mcp`. Claude can list, add, move, complete and undo
 tasks, find stale ones, and run two prompts: **weekly_review** and
 **triage_inbox**. Everything it changes shows in History as `mcp`.
 
+The Laterbase's own Settings tab shows the exact address and steps.
+
 **Claude app / claude.ai / phone** (needs the server on a public https
-address, and `LATERBASE_PUBLIC_URL` set to it): Settings → Connectors → Add
-custom connector, URL `https://your-address/mcp`. Claude opens a Laterbase page
-asking you to allow it. Disconnect it any time from the History tab.
+address): Settings → Connectors → Add custom connector, URL
+`https://your-address/mcp`. Claude opens a Laterbase page asking you to allow
+it. Disconnect it any time from the Laterbase's Settings tab.
 
 **Claude Code**, same OAuth flow:
 
@@ -53,13 +61,16 @@ asking you to allow it. Disconnect it any time from the History tab.
 claude mcp add --transport http laterbase https://your-address/mcp
 ```
 
-or, on your own machine, with the API token instead:
+or with an API token from Settings instead of signing in:
 
 ```bash
-claude mcp add --transport http laterbase http://localhost:8787/mcp --header "Authorization: Bearer $LATERBASE_API_TOKEN"
+claude mcp add --transport http laterbase http://localhost:8787/mcp --header "Authorization: Bearer <token>"
 ```
 
 ## Import an Obsidian list
+
+Paste it into the setup screen or Settings → Bring in a list, which shows a
+preview first. Or from the command line:
 
 ```bash
 npm run import:obsidian -- path/to/list.md --dry-run
@@ -73,8 +84,8 @@ is one batch, so it can be undone in one go.
 
 ## REST API
 
-Scripts send `Authorization: Bearer <LATERBASE_API_TOKEN>` (set the token in
-`.env`; with none set, only browser sign-ins work). The web app uses its
+Scripts send `Authorization: Bearer <token>`, using a token made in Settings
+(or `LATERBASE_API_TOKEN` from `.env`). The web app uses its
 sign-in cookie instead. An optional `X-Laterbase-Actor: web|api|mcp|ai` header
 records who made a change, and every change returns an `X-Laterbase-Batch`
 header naming it for undo.
@@ -90,6 +101,11 @@ header naming it for undo.
 | GET | `/api/events` | The change log, newest first |
 | POST | `/api/batches/:batchId/undo` | Undo a change (refused if anything in it has changed since) |
 | GET/DELETE | `/api/connections[/:clientId]` | Apps connected through OAuth; DELETE disconnects one |
+| POST | `/api/import` | `{"text": "...", "preview": true, "skipDone": true}`: preview or import a pasted list |
+| GET | `/api/backup` | Download a copy of the database |
+| GET/PATCH | `/api/settings` | Web address and setup state (changes: web app only) |
+| GET/POST/DELETE | `/api/tokens[/:id]` | API tokens (web app only) |
+| POST | `/api/password` | `{"current", "password"}` (web app only) |
 
 ## Develop
 

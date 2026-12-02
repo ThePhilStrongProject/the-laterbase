@@ -1,5 +1,6 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 /**
@@ -100,6 +101,20 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX oauth_tokens_client ON oauth_tokens(client_id);
   `,
+  `
+  -- API tokens made from the Settings page. Only hashes are stored.
+  CREATE TABLE api_tokens (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    token_hash    TEXT NOT NULL UNIQUE,
+    created_at    TEXT NOT NULL,
+    last_used_at  TEXT
+  );
+
+  -- Databases that already have a password were set up before the setup screen existed.
+  INSERT INTO settings (key, value)
+    SELECT 'setup_complete', '1' WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'password');
+  `,
 ];
 
 export function openDatabase(path: string): DatabaseSync {
@@ -123,5 +138,35 @@ function migrate(db: DatabaseSync): void {
       db.exec('ROLLBACK');
       throw err;
     }
+  }
+}
+
+/** Writes a consistent copy of the database to `path` (safe while it is in use). */
+export function backupTo(db: DatabaseSync, path: string): void {
+  db.prepare('VACUUM INTO ?').run(path);
+}
+
+/**
+ * A consistent copy of the whole database, as the bytes of an SQLite file, for
+ * downloading. Secrets in settings (the Claude API key) are left out of it.
+ */
+export function snapshot(db: DatabaseSync, options: { omitSettings?: string[] } = {}): Buffer {
+  const dir = mkdtempSync(join(tmpdir(), 'laterbase-'));
+  try {
+    const file = join(dir, 'snapshot.db');
+    backupTo(db, file);
+    if (options.omitSettings?.length) {
+      const copy = new DatabaseSync(file);
+      try {
+        const marks = options.omitSettings.map(() => '?').join(', ');
+        copy.prepare(`DELETE FROM settings WHERE key IN (${marks})`).run(...options.omitSettings);
+        copy.exec('VACUUM');
+      } finally {
+        copy.close();
+      }
+    }
+    return readFileSync(file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }

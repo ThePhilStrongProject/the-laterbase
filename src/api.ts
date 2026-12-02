@@ -3,7 +3,9 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { secureHeaders } from 'hono/secure-headers';
 import { z, ZodError } from 'zod';
 import { LoginThrottle, type AuthStore } from './auth.ts';
-import { clientAddress, digest, isHttps, requireSameOrigin, secretMatches } from './http.ts';
+import { clientAddress, digest, isHttps, publicBaseUrl, requireSameOrigin, secretMatches, type ProxyOptions } from './http.ts';
+import { AiError, type Ai, type Scope, type ScopeTask } from './ai.ts';
+import { importParsedList, parseObsidianList, type ParsedList, type ParsedTask } from './import/obsidian.ts';
 import {
   LaterbaseError,
   NewProjectInput,
@@ -18,12 +20,18 @@ import {
 import type { OAuthStore } from './oauth.ts';
 import { mountOAuthAndMcp } from './oauth-routes.ts';
 import type { TaskService } from './service.ts';
+import { SetupGate, type SettingsStore } from './settings.ts';
 import { serveStatic } from './static.ts';
 
 export type AppOptions = {
   service: TaskService;
   auth: AuthStore;
   oauth: OAuthStore;
+  settings: SettingsStore;
+  /** Guards first-time setup; made from `auth` if not given. */
+  setup?: SetupGate;
+  /** Returns a copy of the database for "Download a backup"; omit to turn that off. */
+  backup?: () => Uint8Array;
   /**
    * Optional token for scripts: requests may send `Authorization: Bearer <token>`
    * instead of logging in. Leave unset to accept only browser logins.
@@ -31,11 +39,21 @@ export type AppOptions = {
   apiToken?: string;
   /** Trust X-Forwarded-* headers (set when behind Caddy). */
   trustProxy?: boolean;
-  /** The public address, e.g. https://todo.example.com, used in OAuth metadata. */
+  /**
+   * The public address, e.g. https://todo.example.com, used in OAuth metadata.
+   * When set (LATERBASE_PUBLIC_URL), it wins over the one confirmed in Settings.
+   */
   publicUrl?: string;
   /** Folder with the web app's files; omit to serve the API only. */
   publicDir?: string;
   throttle?: LoginThrottle;
+  /**
+   * The app's own AI (Claude). It's used only when there's a key: `aiKey`, or
+   * one saved in Settings. Without one, lists are read with the format rules.
+   */
+  ai?: Ai;
+  /** A key from the server's settings (ANTHROPIC_API_KEY); wins over one saved in the web app. */
+  aiKey?: string;
 };
 
 type Env = { Variables: { via: 'token' | 'session' } };
@@ -61,14 +79,140 @@ const TaskQueryParams = z.object({
 });
 
 const LoginInput = z.strictObject({ password: z.string().min(1).max(1000) });
+const NewPassword = z.string().max(1000).refine((p) => p.length >= 10, 'Use at least 10 characters');
+const SetupCheckInput = z.strictObject({ code: z.string().max(100) });
+const SetupInput = z.strictObject({ code: z.string().max(100), password: NewPassword });
+const PasswordChange = z.strictObject({ current: z.string().max(1000), password: NewPassword });
+const SettingsPatch = z.strictObject({
+  publicUrl: z.string().max(500).nullable().optional(),
+  setupComplete: z.literal(true).optional(),
+});
+const NewToken = z.strictObject({ name: z.string().trim().min(1, 'Give it a name').max(60) });
+const ListText = z.string().max(200_000);
+/** Unknown fields are dropped, so a list straight from /api/import/read can be sent back as it is. */
+const ImportedSubtask = z.object({
+  title: z.string().trim().min(1, 'Every task needs a title').max(500),
+  done: z.boolean(),
+});
+const ImportedTask = z.object({
+  title: z.string().trim().min(1, 'Every task needs a title').max(500),
+  done: z.boolean(),
+  notedOn: z.iso.date().nullable().optional(),
+  subtasks: z.array(ImportedSubtask).max(500),
+});
+/** A list the person has checked (and maybe edited) in the preview. */
+const ImportedList = z.strictObject({
+  inbox: z.array(ImportedTask).max(5000),
+  projects: z
+    .array(
+      z.strictObject({
+        name: z.string().trim().min(1, 'Every project needs a name').max(200),
+        deferred: z.boolean(),
+        tasks: z.array(ImportedTask).max(5000),
+      }),
+    )
+    .max(500),
+});
+const ImportInput = z.union([
+  z.strictObject({ text: ListText, preview: z.boolean().optional(), skipDone: z.boolean().optional() }),
+  z.strictObject({ list: ImportedList, skipDone: z.boolean().optional() }),
+]);
+const ReadListInput = z.strictObject({ text: ListText });
+const QuickReadInput = z.strictObject({
+  text: z.string().trim().min(1, 'Type something first').max(1000),
+  /** The person's own date, so "Friday" means their Friday. */
+  today: z.iso.date().optional(),
+});
+/** One task from the add-task bar's suggestion card, as the person left it. */
+const ConfirmedTask = z.object({
+  title: z.string().trim().min(1, 'Every task needs a title').max(500),
+  projectId: z.number().int().positive().nullable(),
+  dueDate: z.iso.date().nullable().optional(),
+  notes: z.string().max(10_000).nullable().optional(),
+  subtasks: z.array(z.string().trim().min(1, 'Every sub-task needs a title').max(500)).max(50),
+});
+const QuickConfirmInput = z.strictObject({ tasks: z.array(ConfirmedTask).min(1).max(50) });
+
+const TaskTitle = z.string().trim().min(1, 'Every task needs a title').max(500);
+/** Ask Claude to tidy a draft in the new-task form. */
+const TidyDraftInput = z.strictObject({
+  title: TaskTitle,
+  notes: z.string().max(10_000).optional(),
+  projectId: z.number().int().positive().nullable().optional(),
+  dueDate: z.iso.date().nullable().optional(),
+  today: z.iso.date().optional(),
+});
+const oneTarget = (p: { projectId?: number; taskId?: number }) => (p.projectId === undefined) !== (p.taskId === undefined);
+/** Tidy or plan a project or a task (and its sub-tasks), maybe with answers to Claude's questions. */
+const ScopeInput = z
+  .strictObject({
+    projectId: z.number().int().positive().optional(),
+    taskId: z.number().int().positive().optional(),
+    goal: z.string().max(2000).optional(),
+    answers: z
+      .array(z.strictObject({ question: z.string().max(500), answer: z.string().max(1000) }))
+      .max(5)
+      .optional(),
+    today: z.iso.date().optional(),
+  })
+  .refine(oneTarget, 'Choose a project or a task');
+/** Claude's proposal as the person left it: ids are existing tasks, null is new. */
+const ProposalApply = z
+  .strictObject({
+    projectId: z.number().int().positive().optional(),
+    taskId: z.number().int().positive().optional(),
+    tasks: z
+      .array(
+        z.object({
+          id: z.number().int().positive().nullable(),
+          title: TaskTitle,
+          notes: z.string().max(10_000).nullable(),
+          subtasks: z
+            .array(z.object({ id: z.number().int().positive().nullable(), title: TaskTitle }))
+            .max(100),
+        }),
+      )
+      .max(500),
+    removals: z
+      .array(z.object({ id: z.number().int().positive(), as: z.enum(['dropped', 'done']) }))
+      .max(500),
+  })
+  .refine(oneTarget, 'Choose a project or a task');
+const AiKeyInput = z.strictObject({
+  key: z
+    .string()
+    .trim()
+    .min(1, 'Paste your Claude API key')
+    .max(300)
+    .refine((k) => k.startsWith('sk-ant-'), 'A Claude API key starts with sk-ant-'),
+});
+
+const countTasks = (tasks: ParsedTask[]): number => tasks.reduce((n, t) => n + 1 + countTasks(t.subtasks), 0);
+/** A checked task back in the parser's shape (sub-tasks have no sub-tasks of their own). */
+const withSubtasks = (t: z.infer<typeof ImportedTask>): ParsedTask => ({
+  title: t.title,
+  done: t.done,
+  notedOn: t.notedOn ?? null,
+  subtasks: t.subtasks.map((s) => ({ ...s, notedOn: null, subtasks: [] })),
+});
+const countList = (list: ParsedList) => countTasks(list.inbox) + list.projects.reduce((n, p) => n + countTasks(p.tasks), 0);
 
 export function createApp(options: AppOptions): Hono<Env> {
-  const { service, auth, oauth } = options;
+  const { service, auth, oauth, settings } = options;
+  const setup = options.setup ?? new SetupGate(auth);
   if (options.apiToken !== undefined && options.apiToken.length < 16) {
     throw new Error('The API token must be at least 16 characters');
   }
   const expectedToken = options.apiToken ? digest(options.apiToken) : null;
   const throttle = options.throttle ?? new LoginThrottle();
+  const tokenOk = (token: string) => secretMatches(token, expectedToken) || settings.verifyApiToken(token);
+  /** The environment setting wins; otherwise the address confirmed in Settings; otherwise worked out per request. */
+  const proxy: ProxyOptions = {
+    trustProxy: options.trustProxy,
+    get publicUrl() {
+      return options.publicUrl ?? settings.publicUrl;
+    },
+  };
   const app = new Hono<Env>();
 
   app.use(
@@ -119,17 +263,60 @@ export function createApp(options: AppOptions): Hono<Env> {
 
   app.get('/api/session', (c) => {
     const token = getCookie(c, SESSION_COOKIE) ?? '';
-    return c.json({ authenticated: auth.checkSession(token).valid, passwordSet: auth.hasPassword() });
+    return c.json({
+      authenticated: auth.checkSession(token).valid,
+      passwordSet: auth.hasPassword(),
+      setupNeeded: setup.needed,
+      setupComplete: settings.setupComplete,
+    });
+  });
+
+  // ---- First-time setup: needs the code from the server log ----
+
+  let settingUp = false;
+  const checkSetupCode = (c: Context, code: string) => {
+    if (!setup.needed || settingUp) throw new LaterbaseError(409, 'This Laterbase is already set up. Reload the page to sign in.');
+    const who = clientAddress(c, proxy);
+    if (throttle.isBlocked(who)) throw new LaterbaseError(429, 'Too many attempts. Try again in 15 minutes.');
+    if (!setup.matches(code)) {
+      throttle.recordFailure(who);
+      throw new LaterbaseError(
+        401,
+        "That code doesn't match. A new code is made each time the server restarts, so use the newest one in the log.",
+      );
+    }
+  };
+
+  app.post('/api/setup/check', async (c) => {
+    requireSameOrigin(c);
+    checkSetupCode(c, SetupCheckInput.parse(await c.req.json()).code);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/setup', async (c) => {
+    requireSameOrigin(c);
+    const { code, password } = SetupInput.parse(await c.req.json());
+    checkSetupCode(c, code);
+    settingUp = true;
+    try {
+      await auth.setPassword(password);
+    } finally {
+      settingUp = false;
+    }
+    throttle.reset(clientAddress(c, proxy));
+    const session = auth.createSession(c.req.header('user-agent') ?? '');
+    setSessionCookie(c, session.token, session.expiresAt);
+    return c.json({ authenticated: true });
   });
 
   app.post('/api/login', async (c) => {
     requireSameOrigin(c);
-    const who = clientAddress(c, options);
+    const who = clientAddress(c, proxy);
     if (throttle.isBlocked(who)) {
       return c.json({ error: 'Too many attempts. Try again in 15 minutes.' }, 429);
     }
     if (!auth.hasPassword()) {
-      throw new LaterbaseError(409, 'No password is set yet. Run "npm run set-password" on the server.');
+      throw new LaterbaseError(409, "This Laterbase hasn't been set up yet. Reload the page to start.");
     }
     const { password } = LoginInput.parse(await c.req.json());
     if (!(await auth.verifyPassword(password))) {
@@ -155,10 +342,12 @@ export function createApp(options: AppOptions): Hono<Env> {
     auth,
     oauth,
     throttle,
-    apiTokenDigest: expectedToken,
+    checkApiToken: tokenOk,
     sessionCookie: SESSION_COOKIE,
     trustProxy: options.trustProxy,
-    publicUrl: options.publicUrl,
+    get publicUrl() {
+      return proxy.publicUrl;
+    },
   });
 
   // ---- Everything else under /api needs a token or a session ----
@@ -167,7 +356,7 @@ export function createApp(options: AppOptions): Hono<Env> {
     const header = c.req.header('authorization');
     if (header !== undefined) {
       const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-      if (!secretMatches(token, expectedToken)) {
+      if (!tokenOk(token)) {
         return c.json({ error: 'Unauthorised' }, 401);
       }
       c.set('via', 'token');
@@ -245,6 +434,271 @@ export function createApp(options: AppOptions): Hono<Env> {
       201,
     );
   });
+
+  /**
+   * What the add-task bar would add, for the person to check: Claude's reading
+   * when there's a key, else the #tag rules. Changes nothing; the checked
+   * tasks come back to /api/quick-add/confirm.
+   */
+  app.post('/api/quick-add/read', async (c) => {
+    sessionOnly(c);
+    const { text, today } = await body(c, QuickReadInput);
+    const projects = service.listProjects().filter((p) => p.status !== 'archived');
+    const key = aiKey();
+    let notice: string | null = null;
+    if (options.ai && key) {
+      try {
+        const suggested = await options.ai.quickAddReader(key)(text, {
+          today: today ?? new Date().toISOString().slice(0, 10),
+          projects: projects.map((p) => p.name),
+        });
+        if (suggested.length > 0) {
+          const tasks = suggested.map((t) => ({
+            title: t.title,
+            projectId: projects.find((p) => p.name === t.project)?.id ?? null,
+            dueDate: t.dueDate,
+            notes: t.notes,
+            subtasks: t.subtasks,
+          }));
+          return c.json({ readBy: 'claude', notice: null, tasks });
+        }
+        notice = "Claude didn't find a task in that, so here it is as typed.";
+      } catch (err) {
+        if (!(err instanceof AiError)) console.error('Reading quick-add text with Claude failed:', err);
+        const why = err instanceof AiError ? err.message : 'something went wrong';
+        notice = `Claude couldn't read it (${why}), so here it is as typed.`;
+      }
+    }
+    const parsed = service.parseQuickAdd(text);
+    const task = { title: parsed.title, projectId: parsed.project?.id ?? null, dueDate: null, notes: null, subtasks: [] };
+    return c.json({ readBy: 'rules', notice, tasks: [task] });
+  });
+
+  /** Adds the tasks the person checked in the suggestion card, as one change. */
+  app.post('/api/quick-add/confirm', async (c) => {
+    const { tasks } = await body(c, QuickConfirmInput);
+    const who = actor(c);
+    const created = change(c, () =>
+      service.batch(who, () =>
+        tasks.map((t) => {
+          const task = service.createTask(
+            { title: t.title, projectId: t.projectId, dueDate: t.dueDate ?? null, notes: t.notes ?? undefined },
+            who,
+          );
+          for (const title of t.subtasks) service.createTask({ title, parentId: task.id }, who);
+          return task;
+        }),
+      ),
+    );
+    return c.json({ tasks: created }, 201);
+  });
+
+  // ---- Tidy and Plan with Claude: suggestions only; /api/ai/apply writes what the person confirmed ----
+
+  const requireAi = () => {
+    const key = aiKey();
+    if (!options.ai || !key) throw new LaterbaseError(409, 'Add a Claude API key in Settings → AI help first');
+    return { ai: options.ai, key };
+  };
+  const askClaude = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof AiError) throw new LaterbaseError(502, `Claude couldn't help (${err.message})`);
+      throw err;
+    }
+  };
+  const projectName = (id: number | null) => (id === null ? null : (service.getProject(id)?.name ?? null));
+  const openSubtasks = (id: number) => service.listTasks({ parentId: id, statuses: ['open', 'deferred'] });
+  const today = (input: { today?: string }) => input.today ?? new Date().toISOString().slice(0, 10);
+
+  /** Claude's suggested title, description and sub-tasks for a draft in the new-task form. */
+  app.post('/api/ai/task', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, TidyDraftInput);
+    const task = {
+      title: input.title,
+      notes: input.notes ?? '',
+      dueDate: input.dueDate ?? null,
+      project: projectName(input.projectId ?? null),
+      subtasks: [],
+    };
+    return c.json(await askClaude(() => ai.taskTidier(key)(task, { today: today(input) })));
+  });
+
+  /** A project's open tasks, or one top-level task with its open sub-tasks: what Claude may change. */
+  const scopeFor = (input: { projectId?: number; taskId?: number; goal?: string }) => {
+    const withSubtasks = (t: { id: number; title: string; notes: string; dueDate: string | null }): ScopeTask => ({
+      id: t.id,
+      title: t.title,
+      notes: t.notes,
+      dueDate: t.dueDate,
+      subtasks: openSubtasks(t.id).map((s) => ({ id: s.id, title: s.title, notes: s.notes })),
+    });
+    if (input.projectId !== undefined) {
+      const project = service.getProject(input.projectId);
+      if (!project) throw new LaterbaseError(404, 'No such project');
+      const top = service
+        .listTasks({ projectId: project.id, statuses: ['open', 'deferred'], limit: 10_000 })
+        .filter((t) => t.parentId === null);
+      const scope: Scope = { kind: 'project', name: project.name, project: null, tasks: top.map(withSubtasks), goal: input.goal ?? '' };
+      return { scope, projectId: project.id as number | null };
+    }
+    const task = service.getTask(input.taskId!);
+    if (!task) throw new LaterbaseError(404, 'No such task');
+    if (task.parentId !== null) throw new LaterbaseError(400, 'Open its parent task to tidy or plan this');
+    const scope: Scope = {
+      kind: 'task',
+      name: task.title,
+      project: projectName(task.projectId),
+      tasks: [withSubtasks(task)],
+      goal: input.goal ?? '',
+    };
+    return { scope, projectId: task.projectId };
+  };
+
+  type Shape = {
+    tasks: { id: number | null; title: string; notes: string | null; subtasks: { id: number | null; title: string }[] }[];
+    removals: { id: number; as: 'dropped' | 'done'; mergedInto?: number | null; reason?: string }[];
+  };
+
+  /**
+   * Makes a proposal safe to show and apply: ids must be in scope and used
+   * once (later uses and unknown ids are dropped), and a task only becomes a
+   * sub-task if all its own sub-tasks move into the new shape (otherwise it
+   * stays a top-level task, with its edits).
+   */
+  const checkProposal = <T extends Shape>(scope: Scope, p: T, strict: boolean): T => {
+    const children = new Map<number, number[]>();
+    for (const t of scope.tasks) {
+      children.set(t.id, t.subtasks.map((s) => s.id));
+      for (const s of t.subtasks) children.set(s.id, []);
+    }
+    const used = new Set<number>();
+    const take = (id: number | null) => {
+      if (id === null) return true;
+      const ok = children.has(id) && !used.has(id);
+      if (!ok && strict) throw new LaterbaseError(400, "That includes a task that isn't open here, or one twice");
+      if (ok) used.add(id);
+      return ok;
+    };
+    let tasks = p.tasks.filter((t) => take(t.id)).map((t) => ({ ...t, subtasks: t.subtasks.filter((s) => take(s.id)) }));
+    const removals = p.removals.filter((r) => take(r.id));
+    const inShape = new Set(tasks.flatMap((t) => [t.id, ...t.subtasks.map((s) => s.id)]).filter((id) => id !== null));
+    const lifted: T['tasks'] = [];
+    tasks = tasks.map((t) => ({
+      ...t,
+      subtasks: t.subtasks.filter((s) => {
+        if (s.id === null || children.get(s.id)!.every((k) => inShape.has(k))) return true;
+        lifted.push({ id: s.id, title: s.title, notes: null, subtasks: [] });
+        return false;
+      }),
+    }));
+    return { ...p, tasks: [...tasks, ...lifted], removals };
+  };
+
+  /** A proposal for the review screen: each existing task with how it was before. */
+  const annotate = (scope: Scope, p: Shape & { summary: string }) => {
+    const before = new Map<number, { title: string; notes: string; parentId: number | null; parentTitle: string | null; subtasks: number }>();
+    for (const t of scope.tasks) {
+      before.set(t.id, { title: t.title, notes: t.notes, parentId: null, parentTitle: null, subtasks: t.subtasks.length });
+      for (const s of t.subtasks) before.set(s.id, { title: s.title, notes: s.notes, parentId: t.id, parentTitle: t.title, subtasks: 0 });
+    }
+    const newTitle = (id: number) =>
+      p.tasks.flatMap((t) => [t, ...t.subtasks]).find((t) => t.id === id)?.title ?? before.get(id)?.title ?? null;
+    return {
+      summary: p.summary,
+      tasks: p.tasks.map((t) => ({
+        ...t,
+        before: t.id === null ? null : before.get(t.id)!,
+        subtasks: t.subtasks.map((s) => ({ ...s, before: s.id === null ? null : before.get(s.id)! })),
+      })),
+      removals: p.removals.map((r) => ({
+        ...r,
+        before: before.get(r.id)!,
+        mergedIntoTitle: r.mergedInto ? newTitle(r.mergedInto) : null,
+      })),
+    };
+  };
+
+  /** Claude's suggested tidy-up of a project, or of a task and its sub-tasks. Changes nothing. */
+  app.post('/api/ai/tidy', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, ScopeInput);
+    const { scope } = scopeFor(input);
+    if (scope.tasks.length === 0) throw new LaterbaseError(400, 'There are no open tasks here to tidy');
+    const proposal = await askClaude(() => ai.tidier(key)(scope, { today: today(input) }));
+    return c.json(annotate(scope, checkProposal(scope, proposal, false)));
+  });
+
+  /** Claude's questions before planning (often none). Changes nothing. */
+  app.post('/api/ai/plan/questions', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, ScopeInput);
+    const { scope } = scopeFor(input);
+    return c.json({ questions: await askClaude(() => ai.planner(key).questions(scope, { today: today(input) })) });
+  });
+
+  /** Claude's plan: what's missing, and any rework of what's there to fit. Changes nothing. */
+  app.post('/api/ai/plan', async (c) => {
+    sessionOnly(c);
+    const { ai, key } = requireAi();
+    const input = await body(c, ScopeInput);
+    const { scope } = scopeFor(input);
+    const plan = await askClaude(() => ai.planner(key).plan(scope, input.answers ?? [], { today: today(input) }));
+    const checked = checkProposal(scope, plan, false);
+    if (checked.tasks.length === 0 && checked.removals.length === 0) {
+      throw new LaterbaseError(502, "Claude couldn't think of anything to add");
+    }
+    return c.json(annotate(scope, checked));
+  });
+
+  /**
+   * Applies a tidy-up or plan, as the person left it, in one change: edits and
+   * moves, new tasks, then removals. Tasks it doesn't list are left alone.
+   */
+  app.post('/api/ai/apply', async (c) => {
+    const input = await body(c, ProposalApply);
+    const { scope, projectId } = scopeFor(input);
+    const { tasks, removals } = checkProposal(scope, input, true);
+    const who = actor(c);
+    const edit = (id: number, title: string, notes: string | null, parentId: number | null) => {
+      const cur = service.getTask(id)!;
+      const patch: { title?: string; notes?: string; parentId?: number | null } = {};
+      if (title !== cur.title) patch.title = title;
+      if (notes !== null && notes !== cur.notes) patch.notes = notes;
+      if (parentId !== cur.parentId) patch.parentId = parentId;
+      if (Object.keys(patch).length > 0) service.updateTask(id, patch, who);
+    };
+    change(c, () =>
+      service.batch(who, () => {
+        // Existing top-level tasks first (a sub-task lifted out becomes its own task).
+        for (const t of tasks) if (t.id !== null) edit(t.id, t.title, t.notes, null);
+        const parents = tasks.map(
+          (t) => t.id ?? service.createTask({ title: t.title, notes: t.notes ?? undefined, projectId }, who).id,
+        );
+        // Then sub-tasks: those moving between parents before tasks becoming sub-tasks,
+        // so a task's own sub-tasks have left it by the time it moves.
+        const subs = tasks.flatMap((t, i) => t.subtasks.map((s) => ({ ...s, parent: parents[i]! })));
+        const wasSubtask = (id: number | null) => id !== null && service.getTask(id)!.parentId !== null;
+        for (const s of [...subs.filter((s) => wasSubtask(s.id)), ...subs.filter((s) => !wasSubtask(s.id))]) {
+          if (s.id === null) service.createTask({ title: s.title, parentId: s.parent }, who);
+          else edit(s.id, s.title, null, s.parent);
+        }
+        // Removals last; sub-tasks before their parents.
+        const ordered = [...removals].sort((a, b) => Number(wasSubtask(b.id)) - Number(wasSubtask(a.id)));
+        for (const r of ordered) {
+          const cur = service.getTask(r.id)!;
+          if (cur.status !== r.as) service.updateTask(r.id, { status: r.as }, who);
+        }
+      }),
+    );
+    return c.json({ ok: true });
+  });
+
   app.get('/api/tasks/:id', (c) => {
     const task = service.getTask(IdParam.parse(c.req.param('id')));
     if (!task) throw new LaterbaseError(404, 'No such task');
@@ -279,6 +733,168 @@ export function createApp(options: AppOptions): Hono<Env> {
   app.delete('/api/connections/:clientId', (c) => {
     if (!oauth.disconnect(c.req.param('clientId'))) throw new LaterbaseError(404, 'No such app');
     return c.json({ disconnected: true });
+  });
+
+  // ---- Settings (from the web app only, so a leaked token can't take over) ----
+
+  const sessionOnly = (c: Context<Env>) => {
+    if (c.get('via') !== 'session') throw new LaterbaseError(403, 'This can only be done from the web app');
+  };
+  /** The Claude key in use: the server's own, else one saved in Settings. */
+  const aiKey = () => options.aiKey ?? settings.anthropicApiKey ?? null;
+  const listReader = () => {
+    const key = aiKey();
+    return options.ai && key ? options.ai.listReader(key) : null;
+  };
+  const settingsView = (c: Context) => ({
+    publicUrl: proxy.publicUrl ?? null,
+    publicUrlLocked: !!options.publicUrl,
+    detectedUrl: publicBaseUrl(c, { trustProxy: options.trustProxy }),
+    mcpUrl: `${publicBaseUrl(c, proxy)}/mcp`,
+    setupComplete: settings.setupComplete,
+    serverApiToken: !!expectedToken,
+    backups: !!options.backup,
+    aiImport: !!listReader(),
+    ai: {
+      available: !!options.ai,
+      keySet: !!aiKey(),
+      // Enough to recognise it, never enough to use it.
+      keyHint: aiKey() ? `sk-ant-…${aiKey()!.slice(-4)}` : null,
+      keyLocked: !!options.aiKey,
+    },
+  });
+
+  app.get('/api/settings', (c) => c.json(settingsView(c)));
+
+  /** Saves a Claude API key, once Claude has accepted it. It's never sent back. */
+  app.put('/api/settings/ai-key', async (c) => {
+    sessionOnly(c);
+    if (!options.ai) throw new LaterbaseError(404, 'AI is not available on this server');
+    if (options.aiKey) throw new LaterbaseError(409, 'The key is set by ANTHROPIC_API_KEY on the server');
+    const { key } = await body(c, AiKeyInput);
+    try {
+      await options.ai.checkKey(key);
+    } catch (err) {
+      if (err instanceof AiError) throw new LaterbaseError(400, err.message);
+      throw err;
+    }
+    settings.setAnthropicApiKey(key);
+    return c.json(settingsView(c));
+  });
+  app.delete('/api/settings/ai-key', (c) => {
+    sessionOnly(c);
+    if (options.aiKey) throw new LaterbaseError(409, 'The key is set by ANTHROPIC_API_KEY on the server');
+    settings.setAnthropicApiKey(null);
+    return c.json(settingsView(c));
+  });
+  app.patch('/api/settings', async (c) => {
+    sessionOnly(c);
+    const patch = await body(c, SettingsPatch);
+    if (patch.publicUrl !== undefined) {
+      if (options.publicUrl) {
+        throw new LaterbaseError(409, 'The address is fixed by LATERBASE_PUBLIC_URL on the server');
+      }
+      settings.setPublicUrl(patch.publicUrl);
+    }
+    if (patch.setupComplete) settings.markSetupComplete();
+    return c.json(settingsView(c));
+  });
+
+  app.post('/api/password', async (c) => {
+    sessionOnly(c);
+    const who = clientAddress(c, proxy);
+    if (throttle.isBlocked(who)) throw new LaterbaseError(429, 'Too many attempts. Try again in 15 minutes.');
+    const { current, password } = await body(c, PasswordChange);
+    if (!(await auth.verifyPassword(current))) {
+      throttle.recordFailure(who);
+      throw new LaterbaseError(401, 'Your current password is wrong');
+    }
+    throttle.reset(who);
+    await auth.setPassword(password);
+    // Every other device is now signed out; keep this one signed in.
+    const session = auth.createSession(c.req.header('user-agent') ?? '');
+    setSessionCookie(c, session.token, session.expiresAt);
+    return c.json({ changed: true });
+  });
+
+  app.get('/api/tokens', (c) => {
+    sessionOnly(c);
+    return c.json(settings.listApiTokens());
+  });
+  app.post('/api/tokens', async (c) => {
+    sessionOnly(c);
+    const { name } = await body(c, NewToken);
+    return c.json(settings.createApiToken(name), 201);
+  });
+  app.delete('/api/tokens/:id', (c) => {
+    sessionOnly(c);
+    if (!settings.revokeApiToken(IdParam.parse(c.req.param('id')))) throw new LaterbaseError(404, 'No such token');
+    return c.json({ revoked: true });
+  });
+
+  // ---- Bring in a pasted list ----
+  const nothingThere = () =>
+    new LaterbaseError(400, "There's nothing to import there. Paste a list with one task per line.");
+
+  /**
+   * Reads a pasted list into projects and tasks, for the person to check and
+   * edit. Changes nothing: only POST /api/import with the checked list writes.
+   * Uses Claude when the server has a key, else the fixed format rules; if
+   * Claude can't read it, falls back to the rules and says why.
+   */
+  app.post('/api/import/read', async (c) => {
+    sessionOnly(c);
+    const { text } = await body(c, ReadListInput);
+    if (!text.trim()) throw nothingThere();
+    let list: ParsedList | null = null;
+    let readBy: 'claude' | 'rules' = 'rules';
+    let notice: string | null = null;
+    const reader = listReader();
+    if (reader) {
+      try {
+        list = await reader(text);
+        readBy = 'claude';
+      } catch (err) {
+        if (!(err instanceof AiError)) console.error('Reading a list with Claude failed:', err);
+        const why = err instanceof AiError ? err.message : 'something went wrong';
+        notice = `Claude couldn't read it (${why}), so it was read with the format rules instead.`;
+      }
+    }
+    list ??= parseObsidianList(text);
+    if (countList(list) === 0 && list.projects.length === 0) throw nothingThere();
+    return c.json({ list, tasks: countList(list), projects: list.projects.length, readBy, notice });
+  });
+
+  /** Imports a checked list ({ list }), or reads and imports text with the format rules ({ text }). */
+  app.post('/api/import', async (c) => {
+    const input = await body(c, ImportInput);
+    const list: ParsedList =
+      'list' in input
+        ? {
+            inbox: input.list.inbox.map(withSubtasks),
+            projects: input.list.projects.map((p) => ({ ...p, tasks: p.tasks.map(withSubtasks) })),
+          }
+        : parseObsidianList(input.text);
+    const tasks = countList(list);
+    if (tasks === 0 && list.projects.length === 0) throw nothingThere();
+    if ('preview' in input && input.preview) return c.json({ list, tasks, projects: list.projects.length });
+    const { skipDone } = input;
+    const summary = change(c, () => importParsedList(service, list, { skipDone }));
+    return c.json(
+      { tasks: summary.tasks.length, projects: summary.projects.length, skippedDone: summary.skippedDone },
+      201,
+    );
+  });
+
+  // ---- Backup: a copy of the whole database ----
+  app.get('/api/backup', (c) => {
+    if (!options.backup) throw new LaterbaseError(404, 'Backups are not available here');
+    const bytes = options.backup();
+    const day = new Date().toISOString().slice(0, 10);
+    c.header('Content-Type', 'application/vnd.sqlite3');
+    c.header('Content-Disposition', `attachment; filename="laterbase-${day}.db"`);
+    c.header('Cache-Control', 'no-store');
+    return c.body(new Uint8Array(bytes));
   });
 
   app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));

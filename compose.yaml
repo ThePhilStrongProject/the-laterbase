@@ -4,8 +4,11 @@ services:
     image: laterbase
     restart: unless-stopped
     init: true
-    # Your settings: LATERBASE_PUBLIC_URL and (optionally) LATERBASE_API_TOKEN.
-    env_file: .env
+    # Optional: fix LATERBASE_PUBLIC_URL or LATERBASE_API_TOKEN here instead of
+    # in the web app's Settings. Without a .env file it runs fine.
+    env_file:
+      - path: .env
+        required: false
     # Fixed for the container; these win over anything in .env.
     environment:
       LATERBASE_DB_PATH: /data/laterbase.db
