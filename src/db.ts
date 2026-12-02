@@ -1,0 +1,127 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+/**
+ * Schema migrations, applied in order. Never edit a migration that has shipped:
+ * add a new one instead. `PRAGMA user_version` records how many have run.
+ */
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE projects (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    status      TEXT    NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'deferred', 'archived')),
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL
+  );
+
+  CREATE TABLE tasks (
+    id               INTEGER PRIMARY KEY,
+    project_id       INTEGER REFERENCES projects(id),
+    parent_id        INTEGER REFERENCES tasks(id),
+    title            TEXT    NOT NULL,
+    notes            TEXT    NOT NULL DEFAULT '',
+    status           TEXT    NOT NULL DEFAULT 'open'
+                             CHECK (status IN ('open', 'done', 'deferred', 'dropped')),
+    due_date         TEXT,
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL,
+    completed_at     TEXT,
+    last_reviewed_at TEXT
+  );
+  CREATE INDEX tasks_project ON tasks(project_id);
+  CREATE INDEX tasks_parent  ON tasks(parent_id);
+  CREATE INDEX tasks_status  ON tasks(status);
+
+  -- The change log. Snapshots are JSON copies of the whole row.
+  CREATE TABLE events (
+    id         INTEGER PRIMARY KEY,
+    batch_id   TEXT    NOT NULL,
+    at         TEXT    NOT NULL,
+    actor      TEXT    NOT NULL,
+    entity     TEXT    NOT NULL CHECK (entity IN ('task', 'project')),
+    entity_id  INTEGER NOT NULL,
+    action     TEXT    NOT NULL CHECK (action IN ('create', 'update', 'delete')),
+    before     TEXT,
+    after      TEXT,
+    summary    TEXT    NOT NULL,
+    undone_at  TEXT
+  );
+  CREATE INDEX events_batch ON events(batch_id);
+  `,
+  `
+  CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  -- Login sessions for the web app. Only a hash of the cookie value is stored.
+  CREATE TABLE sessions (
+    token_hash  TEXT PRIMARY KEY,
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    user_agent  TEXT NOT NULL DEFAULT ''
+  );
+  `,
+  `
+  -- OAuth, so Claude (and other MCP clients) can connect with the user's consent.
+  CREATE TABLE oauth_clients (
+    client_id      TEXT PRIMARY KEY,
+    client_name    TEXT NOT NULL,
+    redirect_uris  TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+  );
+
+  CREATE TABLE oauth_codes (
+    code_hash       TEXT PRIMARY KEY,
+    client_id       TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    redirect_uri    TEXT NOT NULL,
+    code_challenge  TEXT NOT NULL,
+    scope           TEXT NOT NULL,
+    resource        TEXT NOT NULL,
+    expires_at      TEXT NOT NULL
+  );
+
+  -- Only hashes of tokens are stored. A grant is one "connect" by the user;
+  -- refreshing replaces its tokens but keeps the grant.
+  CREATE TABLE oauth_tokens (
+    token_hash    TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+    grant_id      TEXT NOT NULL,
+    client_id     TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    scope         TEXT NOT NULL,
+    resource      TEXT NOT NULL,
+    granted_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL
+  );
+  CREATE INDEX oauth_tokens_client ON oauth_tokens(client_id);
+  `,
+];
+
+export function openDatabase(path: string): DatabaseSync {
+  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA foreign_keys = ON');
+  if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+  migrate(db);
+  return db;
+}
+
+function migrate(db: DatabaseSync): void {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version: number };
+  for (let v = row.user_version; v < MIGRATIONS.length; v++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[v]!);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}

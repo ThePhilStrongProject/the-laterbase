@@ -1,0 +1,19 @@
+services:
+  laterbase:
+    build: .
+    image: laterbase
+    restart: unless-stopped
+    init: true
+    # Your settings: LATERBASE_PUBLIC_URL and (optionally) LATERBASE_API_TOKEN.
+    env_file: .env
+    # Fixed for the container; these win over anything in .env.
+    environment:
+      LATERBASE_DB_PATH: /data/laterbase.db
+      HOST: 0.0.0.0
+      PORT: "8787"
+      LATERBASE_TRUST_PROXY: "1"
+    # Only reachable from the server itself; Caddy is the way in.
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/data

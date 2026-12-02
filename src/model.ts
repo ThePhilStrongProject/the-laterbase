@@ -1,0 +1,110 @@
+import { z } from 'zod';
+
+export const TASK_STATUSES = ['open', 'done', 'deferred', 'dropped'] as const;
+export const PROJECT_STATUSES = ['active', 'deferred', 'archived'] as const;
+/** Who made a change. Recorded on every event in the change log. */
+export const ACTORS = ['web', 'api', 'mcp', 'ai', 'import', 'system'] as const;
+
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+export type Actor = (typeof ACTORS)[number];
+
+export type Project = {
+  id: number;
+  name: string;
+  status: ProjectStatus;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Task = {
+  id: number;
+  /** null means the task is in the Inbox. */
+  projectId: number | null;
+  /** Set for sub-tasks. Only one level of nesting is allowed. */
+  parentId: number | null;
+  title: string;
+  notes: string;
+  status: TaskStatus;
+  /** YYYY-MM-DD */
+  dueDate: string | null;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  lastReviewedAt: string | null;
+};
+
+export type TaskWithSubtasks = Task & { subtasks: Task[] };
+
+export type Board = {
+  inbox: TaskWithSubtasks[];
+  projects: (Project & { tasks: TaskWithSubtasks[] })[];
+};
+
+export type LoggedEvent = {
+  id: number;
+  batchId: string;
+  at: string;
+  actor: Actor;
+  entity: 'task' | 'project';
+  entityId: number;
+  action: 'create' | 'update' | 'delete';
+  summary: string;
+  undoneAt: string | null;
+};
+
+// ---- Input validation -------------------------------------------------------
+
+const title = z.string().trim().min(1, 'Title is required').max(500);
+const projectName = z.string().trim().min(1, 'Name is required').max(100);
+const id = z.number().int().positive();
+const dueDate = z.iso.date();
+
+export const NewProjectInput = z.strictObject({
+  name: projectName,
+  status: z.enum(PROJECT_STATUSES).optional(),
+});
+export type NewProjectInput = z.infer<typeof NewProjectInput>;
+
+export const ProjectPatch = z.strictObject({
+  name: projectName.optional(),
+  status: z.enum(PROJECT_STATUSES).optional(),
+  sortOrder: z.number().int().optional(),
+});
+export type ProjectPatch = z.infer<typeof ProjectPatch>;
+
+export const NewTaskInput = z.strictObject({
+  title,
+  notes: z.string().max(10_000).optional(),
+  projectId: id.nullable().optional(),
+  parentId: id.nullable().optional(),
+  status: z.enum(TASK_STATUSES).optional(),
+  dueDate: dueDate.nullable().optional(),
+});
+export type NewTaskInput = z.infer<typeof NewTaskInput>;
+
+export const TaskPatch = z.strictObject({
+  title: title.optional(),
+  notes: z.string().max(10_000).optional(),
+  projectId: id.nullable().optional(),
+  parentId: id.nullable().optional(),
+  status: z.enum(TASK_STATUSES).optional(),
+  dueDate: dueDate.nullable().optional(),
+  sortOrder: z.number().int().optional(),
+});
+export type TaskPatch = z.infer<typeof TaskPatch>;
+
+export const QuickAddInput = z.strictObject({
+  text: z.string().trim().min(1, 'Text is required').max(1000),
+});
+
+/** An error the API turns into an HTTP response with this status. */
+export class LaterbaseError extends Error {
+  readonly status: 400 | 401 | 403 | 404 | 409 | 429;
+  constructor(status: 400 | 401 | 403 | 404 | 409 | 429, message: string) {
+    super(message);
+    this.status = status;
+  }
+}

@@ -1,0 +1,104 @@
+# The Laterbase
+
+*"Stick it on the laterbase."*
+
+A small, self-hosted to-do service: projects, tasks, an Inbox, and a change log
+you can undo. Claude can read and tidy it through MCP. See
+[DESIGN.md](DESIGN.md) for the plan.
+
+## Run it
+
+Needs Node.js 26 or newer (it runs the TypeScript directly; no build step).
+
+```bash
+npm install
+cp .env.example .env    # adjust if needed
+npm run set-password    # the password for the web app
+npm start
+```
+
+Then open http://localhost:8787 and sign in. On a phone, use the browser's
+"Add to Home Screen" to install it as an app.
+
+To put it on a server (Docker behind Caddy), follow [DEPLOY.md](DEPLOY.md).
+`npm run backup` writes a safe copy of the database to `data/backups/` and
+keeps the newest 30.
+
+### The web app
+
+- **Quick-add box** at the top. Tasks go to the Inbox; type `#garden` (or tap a
+  project chip) to file one under a project.
+- **Tap the circle** to complete a task, **tap the title** to edit it (notes,
+  due date, project, sub-tasks, defer, drop).
+- **Inbox items** have a "Move…" menu for filing them quickly.
+- **Every change can be undone**: from the pop-up straight after, or from the
+  History tab, which also shows who made each change (you, a script, Claude).
+- Signing in keeps you signed in for 90 days from your last visit. Setting a
+  new password with `npm run set-password` signs every device out.
+
+## Connect Claude (MCP)
+
+The MCP endpoint is `/mcp`. Claude can list, add, move, complete and undo
+tasks, find stale ones, and run two prompts: **weekly_review** and
+**triage_inbox**. Everything it changes shows in History as `mcp`.
+
+**Claude app / claude.ai / phone** (needs the server on a public https
+address, and `LATERBASE_PUBLIC_URL` set to it): Settings → Connectors → Add
+custom connector, URL `https://your-address/mcp`. Claude opens a Laterbase page
+asking you to allow it. Disconnect it any time from the History tab.
+
+**Claude Code**, same OAuth flow:
+
+```bash
+claude mcp add --transport http laterbase https://your-address/mcp
+```
+
+or, on your own machine, with the API token instead:
+
+```bash
+claude mcp add --transport http laterbase http://localhost:8787/mcp --header "Authorization: Bearer $LATERBASE_API_TOKEN"
+```
+
+## Import an Obsidian list
+
+```bash
+npm run import:obsidian -- path/to/list.md --dry-run
+npm run import:obsidian -- path/to/list.md
+```
+
+Date lines (`02/03/26`) start Inbox items, other plain lines start projects,
+indented bullets become sub-tasks, `(done)` or `[x]` marks finished items, and
+a project whose only item is `Defer` is imported as deferred. The whole import
+is one batch, so it can be undone in one go.
+
+## REST API
+
+Scripts send `Authorization: Bearer <LATERBASE_API_TOKEN>` (set the token in
+`.env`; with none set, only browser sign-ins work). The web app uses its
+sign-in cookie instead. An optional `X-Laterbase-Actor: web|api|mcp|ai` header
+records who made a change, and every change returns an `X-Laterbase-Batch`
+header naming it for undo.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/board` | Projects with their tasks and sub-tasks, plus the Inbox (`?status=open,deferred`, `?includeArchived=true`) |
+| POST | `/api/quick-add` | `{"text": "Buy light bulbs #garden"}`: a `#tag` files it under a project (a unique 3+ letter prefix works) |
+| GET/POST | `/api/tasks` | List (`?projectId=3\|inbox&status=open,done&q=board`) or create |
+| GET/PATCH | `/api/tasks/:id` | Read or change title, notes, status, dueDate, projectId, parentId, sortOrder |
+| GET/POST | `/api/projects` | List or create |
+| GET/PATCH | `/api/projects/:id` | Read or change name, status, sortOrder |
+| GET | `/api/events` | The change log, newest first |
+| POST | `/api/batches/:batchId/undo` | Undo a change (refused if anything in it has changed since) |
+| GET/DELETE | `/api/connections[/:clientId]` | Apps connected through OAuth; DELETE disconnects one |
+
+## Develop
+
+```bash
+npm run check   # type-check and run the tests
+npm run dev     # restart on file changes
+```
+
+The web app is plain JavaScript modules in `public/` using
+[Preact](https://preactjs.com) + [htm](https://github.com/developit/htm),
+served straight from `node_modules`, so there is no front-end build either.
+App icons are drawn by `scripts/make-icons.py`.
