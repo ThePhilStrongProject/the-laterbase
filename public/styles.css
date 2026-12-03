@@ -823,6 +823,39 @@ button.new-task {
   animation: rise-in 0.2s ease-out;
 }
 
+/* Claude's answer to a question: text to read, nothing to confirm. */
+.answer-question {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.answer-text {
+  display: grid;
+  gap: 8px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.answer-text p,
+.answer-text ul {
+  margin: 0;
+}
+
+.answer-text ul {
+  display: grid;
+  gap: 3px;
+  padding-left: 1.2em;
+}
+
+.answer-text strong {
+  font-weight: 650;
+}
+
+.answer .row {
+  justify-content: flex-end;
+}
+
 .suggestion.rules {
   box-shadow:
     0 0 0 1.5px var(--line),

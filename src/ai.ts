@@ -27,8 +27,52 @@ export type SuggestedTask = {
   atTop: boolean;
 };
 
-/** Reads what was typed in the add-task bar into one or more tasks for the person to check. */
-export type QuickAddReader = (text: string, context: { today: string; projects: string[] }) => Promise<SuggestedTask[]>;
+/** What was typed in the add-task bar: tasks to check, or a question about their lists. */
+export type QuickReading = { kind: 'tasks'; tasks: SuggestedTask[] } | { kind: 'question' };
+
+/** Reads what was typed in the add-task bar into one or more tasks for the person to check, or spots a question. */
+export type QuickAddReader = (text: string, context: { today: string; projects: string[] }) => Promise<QuickReading>;
+
+/** What Claude can look up while answering a question. Dates are YYYY-MM-DD and inclusive. */
+export type TaskLookup = {
+  text?: string;
+  /** A project name, or "Inbox". */
+  project?: string;
+  statuses?: ('open' | 'done' | 'deferred' | 'dropped')[];
+  dueFrom?: string;
+  dueTo?: string;
+  completedFrom?: string;
+  completedTo?: string;
+  limit?: number;
+};
+
+/** A task as Claude sees it when answering a question. */
+export type FoundTask = {
+  title: string;
+  /** Its project's name, or null for the Inbox. */
+  project: string | null;
+  /** The task it's a step of, if it's a sub-task. */
+  stepOf: string | null;
+  status: string;
+  dueDate: string | null;
+  /** The day it was done, where they are. */
+  doneOn: string | null;
+  addedOn: string;
+  notes: string;
+  waitingOn: string;
+  priority: number | null;
+  repeat: string | null;
+};
+
+/** The person's lists, read-only, for answering a question. */
+export type AskContext = {
+  today: string;
+  projects: { name: string; status: string; targetDate: string | null; openTasks: number }[];
+  find: (lookup: TaskLookup) => FoundTask[];
+};
+
+/** Answers a question about their lists, in short plain text. Never changes anything. */
+export type Asker = (question: string, context: AskContext) => Promise<string>;
 
 /** A task to tidy: an existing one, or a draft in the new-task form. */
 export type TaskToTidy = {
@@ -171,6 +215,7 @@ export class AiError extends Error {}
 export type Ai = {
   listReader(apiKey: string): ListReader;
   quickAddReader(apiKey: string): QuickAddReader;
+  asker(apiKey: string): Asker;
   taskTidier(apiKey: string): TaskTidier;
   tidier(apiKey: string): Tidier;
   planner(apiKey: string): Planner;
@@ -274,6 +319,9 @@ function answer<T>(response: { stop_reason: string | null; parsed_output: T | nu
 }
 
 const Suggestion = z.object({
+  question: z
+    .boolean()
+    .describe('True if they are asking about their lists or want something summarised or looked up, rather than adding something to do'),
   tasks: z.array(
     z.object({
       title: z.string(),
@@ -287,6 +335,8 @@ const Suggestion = z.object({
 });
 
 const QUICK_ADD_SYSTEM = `Someone has typed into the quick-add box of their to-do app. Turn it into tasks for them to check before anything is saved.
+
+First decide whether it's a question instead. The box also takes questions and requests about their lists: "what did I get done last week?", "what's due this month?", "summarise the Garden project", "anything waiting on Sarah?", "how many tasks are in my inbox?". If it is one, set question to true and leave tasks empty: someone else answers it. Something to do, even phrased as a question or reminder ("can you remind me to call mum?", "should I book the MOT"), is a task: set question to false.
 
 - Usually it's one task. Make several only when they clearly list separate things to do ("milk, bin bags and call the plumber").
 - Title: a short action in their words. Drop filler like "remind me to", "I need to", "don't forget"; start with a capital letter. Don't add detail they didn't give.
@@ -727,8 +777,10 @@ export function claudeQuickAddReader(options: { apiKey?: string; model?: string 
         messages: [{ role: 'user', content: context }],
       }),
     );
-    return answer(response)
-      .tasks.map((t) => ({
+    const reading = answer(response);
+    if (reading.question) return { kind: 'question' };
+    const tasks = reading.tasks
+      .map((t) => ({
         title: clean(t.title),
         project: t.project && projects.includes(t.project) ? t.project : null,
         dueDate: isoDate(t.dueDate),
@@ -737,6 +789,130 @@ export function claudeQuickAddReader(options: { apiKey?: string; model?: string 
         atTop: t.atTop === true,
       }))
       .filter((t) => t.title);
+    return { kind: 'tasks', tasks };
+  };
+}
+
+const ASK_SYSTEM = `You answer a question someone has typed into the box at the top of their to-do app: what they got done, what's due, what a project still needs, what's waiting on whom, and the like. You can only read their lists; you can't change anything, so if they ask you to, say they can type it as a task or do it in the app.
+
+Look things up with find_tasks before answering; don't guess. Search as often as you need (a date range, a project, a word), and widen the search if the first comes back empty. Dates in your searches are inclusive. Work out ranges from today's date: "last week" is Monday to Sunday of the week before this one; "in a month" or "this month" means from today to the same day next month unless they clearly mean the calendar month.
+
+How to answer:
+- Answer the question directly, first. Then the detail that matters.
+- Short and plain, for a phone screen. Plain text only: no headings, tables or links. Use "- " bullet lines for lists, and **bold** sparingly for a project or day name.
+- Group by project or by day when that makes a long list easier to read. Give dates as weekday and day (e.g. "Thu 4 Dec").
+- Use their task titles as written. Say how many when there are many, and mention the most important rather than listing dozens.
+- If nothing matches, say so plainly and say what you looked for.`;
+
+const FIND_TASKS: Anthropic.Tool = {
+  name: 'find_tasks',
+  description:
+    'Search their tasks (sub-tasks included). Every filter is optional and they combine. With no statuses it finds open and snoozed (deferred) tasks only; ask for "done" to see finished work, with completedFrom/completedTo for when.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      text: { type: 'string', description: 'Words to find in the title, notes or who it is waiting on' },
+      project: { type: 'string', description: 'A project name, or "Inbox"' },
+      statuses: { type: 'array', items: { type: 'string', enum: ['open', 'done', 'deferred', 'dropped'] } },
+      dueFrom: { type: 'string', description: 'YYYY-MM-DD: due on or after this day' },
+      dueTo: { type: 'string', description: 'YYYY-MM-DD: due on or before this day' },
+      completedFrom: { type: 'string', description: 'YYYY-MM-DD: done on or after this day' },
+      completedTo: { type: 'string', description: 'YYYY-MM-DD: done on or before this day' },
+      limit: { type: 'integer', description: 'Most tasks to return (default 100, at most 300)' },
+    },
+    additionalProperties: false,
+  },
+};
+
+/** One found task as a line for Claude. */
+const describeFound = (t: FoundTask) =>
+  [
+    `- ${t.title}`,
+    ` [${t.project ?? 'Inbox'}${t.stepOf ? ` › step of "${t.stepOf}"` : ''}]`,
+    t.status !== 'open' ? ` (${t.status}${t.doneOn ? ` ${t.doneOn}` : ''})` : '',
+    t.dueDate ? ` (due ${t.dueDate})` : '',
+    t.priority ? ` (priority ${t.priority})` : '',
+    t.waitingOn ? ` (waiting on ${t.waitingOn})` : '',
+    t.repeat ? ` (repeats ${t.repeat})` : '',
+    ` (added ${t.addedOn})`,
+    t.notes.trim() ? `\n    notes: ${oneLine(t.notes).slice(0, 200)}` : '',
+  ].join('');
+
+/** Runs a find_tasks call, turning bad input into a message for Claude rather than an error. */
+function runFind(find: AskContext['find'], input: unknown): string {
+  const raw = (input ?? {}) as Record<string, unknown>;
+  const date = (v: unknown) => (typeof v === 'string' && isoDate(v) ? v : undefined);
+  const statuses = Array.isArray(raw.statuses)
+    ? (raw.statuses.filter((s) => ['open', 'done', 'deferred', 'dropped'].includes(s as string)) as TaskLookup['statuses'])
+    : undefined;
+  const limit = Math.min(Math.max(Number(raw.limit) || 100, 1), 300);
+  const found = find({
+    text: typeof raw.text === 'string' && raw.text.trim() ? raw.text.trim() : undefined,
+    project: typeof raw.project === 'string' && raw.project.trim() ? raw.project.trim() : undefined,
+    statuses: statuses?.length ? statuses : undefined,
+    dueFrom: date(raw.dueFrom),
+    dueTo: date(raw.dueTo),
+    completedFrom: date(raw.completedFrom),
+    completedTo: date(raw.completedTo),
+  });
+  if (!found.length) return 'No tasks match.';
+  const shown = found.slice(0, limit);
+  const more = found.length > shown.length ? `\n(${found.length - shown.length} more not shown: narrow the search to see them)` : '';
+  return `${found.length} ${found.length === 1 ? 'task' : 'tasks'}:\n${shown.map(describeFound).join('\n')}${more}`;
+}
+
+/** An Asker that lets Claude search the lists (read-only) before answering. */
+export function claudeAsker(options: { apiKey?: string; model?: string } = {}): Asker {
+  const client = new Anthropic({ apiKey: options.apiKey, timeout: 60_000, maxRetries: 1 });
+  const model = options.model ?? DEFAULT_MODEL;
+  return async (question, { today, projects, find }) => {
+    const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+    const listing = projects.length
+      ? projects
+          .map(
+            (p) =>
+              `- ${p.name}${p.status !== 'active' ? ` (${p.status})` : ''}${p.targetDate ? ` (works towards ${p.targetDate})` : ''}: ${p.openTasks} open`,
+          )
+          .join('\n')
+      : 'They have no projects yet.';
+    const messages: Anthropic.MessageParam[] = [
+      {
+        role: 'user',
+        content: `Today is ${weekday} ${today}.\n\nTheir projects (plus the Inbox, for things not filed yet):\n${listing}\n\nTheir question:\n<question>\n${question}\n</question>`,
+      },
+    ];
+    for (let turn = 0; turn < 8; turn++) {
+      const response = await callClaude(() =>
+        client.messages.create({
+          model,
+          max_tokens: 4000,
+          output_config: { effort: 'low' },
+          system: ASK_SYSTEM,
+          tools: [FIND_TASKS],
+          messages,
+        }),
+      );
+      if (response.stop_reason === 'refusal') throw new AiError('Claude declined to answer');
+      const calls = response.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
+      if (response.stop_reason !== 'tool_use' || !calls.length) {
+        const text = response.content
+          .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+          .join('')
+          .trim();
+        if (!text) throw new AiError('Claude didn’t answer');
+        return text.slice(0, 8000);
+      }
+      messages.push({ role: 'assistant', content: response.content });
+      messages.push({
+        role: 'user',
+        content: calls.map((call) => ({
+          type: 'tool_result' as const,
+          tool_use_id: call.id,
+          content: call.name === 'find_tasks' ? runFind(find, call.input) : `There is no tool called ${call.name}.`,
+        })),
+      });
+    }
+    throw new AiError('it took too many look-ups to answer');
   };
 }
 
@@ -747,6 +923,7 @@ export function claudeAi(options: { model?: string } = {}): Ai {
     key: string;
     list: ListReader;
     quick: QuickAddReader;
+    asker: Asker;
     task: TaskTidier;
     tidier: Tidier;
     planner: Planner;
@@ -760,6 +937,7 @@ export function claudeAi(options: { model?: string } = {}): Ai {
         key: apiKey,
         list: claudeListReader({ apiKey, model }),
         quick: claudeQuickAddReader({ apiKey, model }),
+        asker: claudeAsker({ apiKey, model }),
         task: claudeTaskTidier({ apiKey, model }),
         tidier: claudeTidier({ apiKey, model }),
         planner: claudePlanner({ apiKey, model }),
@@ -773,6 +951,7 @@ export function claudeAi(options: { model?: string } = {}): Ai {
   return {
     listReader: (apiKey) => forKey(apiKey).list,
     quickAddReader: (apiKey) => forKey(apiKey).quick,
+    asker: (apiKey) => forKey(apiKey).asker,
     taskTidier: (apiKey) => forKey(apiKey).task,
     tidier: (apiKey) => forKey(apiKey).tidier,
     planner: (apiKey) => forKey(apiKey).planner,

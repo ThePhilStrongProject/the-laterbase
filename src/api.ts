@@ -4,7 +4,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import { z, ZodError } from 'zod';
 import { LoginThrottle, type AuthStore } from './auth.ts';
 import { clientAddress, digest, isHttps, publicBaseUrl, requireSameOrigin, secretMatches, type ProxyOptions } from './http.ts';
-import { AiError, type Ai, type InboxScope, type Priorities, type Scope, type ScopeTask, type SortProposal } from './ai.ts';
+import { AiError, type Ai, type AskContext, type InboxScope, type Priorities, type Scope, type ScopeTask, type SortProposal } from './ai.ts';
 import { importParsedList, parseObsidianList, type ParsedList, type ParsedTask } from './import/obsidian.ts';
 import {
   LaterbaseError,
@@ -505,6 +505,51 @@ export function createApp(options: AppOptions): Hono<Env> {
     );
   });
 
+  /** The person's lists, read-only, for Claude to answer a question from the add-task bar. */
+  const askContext = (today: string): AskContext => {
+    const projects = service.listProjects();
+    const names = new Map(projects.map((p) => [p.id, p.name]));
+    const all = service.listTasks({ limit: 100_000 });
+    const titles = new Map(all.map((t) => [t.id, t.title]));
+    const open = new Map<number, number>();
+    for (const t of all) if (t.projectId !== null && t.status === 'open') open.set(t.projectId, (open.get(t.projectId) ?? 0) + 1);
+    const inRange = (day: string | null, from?: string, to?: string) =>
+      (!from && !to) || (day !== null && (!from || day >= from) && (!to || day <= to));
+    return {
+      today,
+      projects: projects.map((p) => ({ name: p.name, status: p.status, targetDate: p.targetDate, openTasks: open.get(p.id) ?? 0 })),
+      find: (q) => {
+        let projectId: number | 'inbox' | undefined;
+        if (q.project) {
+          if (/^inbox$/i.test(q.project)) projectId = 'inbox';
+          else {
+            const project = service.matchProject(q.project, { includeArchived: true });
+            if (!project) return [];
+            projectId = project.id;
+          }
+        }
+        const statuses = q.statuses ?? ['open', 'deferred'];
+        return service
+          .listTasks({ projectId, statuses, q: q.text, limit: 100_000 })
+          .map((t) => ({ task: t, doneOn: t.status === 'done' && t.completedAt ? service.dayOf(t.completedAt) : null }))
+          .filter(({ task, doneOn }) => inRange(task.dueDate, q.dueFrom, q.dueTo) && inRange(doneOn, q.completedFrom, q.completedTo))
+          .map(({ task: t, doneOn }) => ({
+            title: t.title,
+            project: t.projectId === null ? null : (names.get(t.projectId) ?? null),
+            stepOf: t.parentId === null ? null : (titles.get(t.parentId) ?? null),
+            status: t.status,
+            dueDate: t.dueDate,
+            doneOn,
+            addedOn: service.dayOf(t.createdAt),
+            notes: t.notes,
+            waitingOn: t.waitingOn,
+            priority: t.priority,
+            repeat: t.repeat,
+          }));
+      },
+    };
+  };
+
   /**
    * What the add-task bar would add, for the person to check: Claude's reading
    * when there's a key, else the #tag rules. Changes nothing; the checked
@@ -518,10 +563,19 @@ export function createApp(options: AppOptions): Hono<Env> {
     let notice: string | null = null;
     if (options.ai && key) {
       try {
-        const suggested = await options.ai.quickAddReader(key)(text, {
-          today: today ?? new Date().toISOString().slice(0, 10),
-          projects: projects.map((p) => p.name),
-        });
+        const day = today ?? service.today();
+        const reading = await options.ai.quickAddReader(key)(text, { today: day, projects: projects.map((p) => p.name) });
+        if (reading.kind === 'question') {
+          try {
+            const answer = await options.ai.asker(key)(text, askContext(day));
+            return c.json({ readBy: 'claude', notice: null, tasks: [], answer });
+          } catch (err) {
+            if (!(err instanceof AiError)) console.error('Answering with Claude failed:', err);
+            const why = err instanceof AiError ? err.message : 'something went wrong';
+            throw new LaterbaseError(502, `Claude couldn't answer that (${why})`);
+          }
+        }
+        const suggested = reading.tasks;
         if (suggested.length > 0) {
           const tasks = suggested.map((t) => ({
             title: t.title,
@@ -531,7 +585,7 @@ export function createApp(options: AppOptions): Hono<Env> {
             subtasks: t.subtasks,
             position: t.atTop ? 'top' : 'bottom',
           }));
-          return c.json({ readBy: 'claude', notice: null, tasks });
+          return c.json({ readBy: 'claude', notice: null, tasks, answer: null });
         }
         notice = "Claude didn't find a task in that, so here it is as typed.";
       } catch (err) {
@@ -542,7 +596,7 @@ export function createApp(options: AppOptions): Hono<Env> {
     }
     const parsed = service.parseQuickAdd(text);
     const task = { title: parsed.title, projectId: parsed.project?.id ?? null, dueDate: null, notes: null, subtasks: [] };
-    return c.json({ readBy: 'rules', notice, tasks: [task] });
+    return c.json({ readBy: 'rules', notice, tasks: [task], answer: null });
   });
 
   /** Adds the tasks the person checked in the suggestion card, as one change. */

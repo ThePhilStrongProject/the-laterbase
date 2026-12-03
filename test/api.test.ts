@@ -8,6 +8,7 @@ import {
   type PlanAnswer,
   type Planner,
   type Proposal,
+  type Asker,
   type QuickAddReader,
   type Scope,
   type TaskTidier,
@@ -35,11 +36,12 @@ const GOOD_KEY = 'sk-ant-test-key-1234';
 /** Stands in for Claude: reads with `reader` (and `quick`), and accepts only GOOD_KEY. */
 const fakeAi = (
   reader: ListReader,
-  quick: QuickAddReader = async () => [],
-  tidiers: { task?: TaskTidier; tidier?: Tidier; planner?: Planner; reviser?: Reviser; sorter?: Sorter; prioritiser?: Prioritiser } = {},
+  quick: QuickAddReader = async () => ({ kind: 'tasks', tasks: [] }),
+  tidiers: { asker?: Asker; task?: TaskTidier; tidier?: Tidier; planner?: Planner; reviser?: Reviser; sorter?: Sorter; prioritiser?: Prioritiser } = {},
 ): Ai => ({
   listReader: () => reader,
   quickAddReader: () => quick,
+  asker: () => tidiers.asker ?? (async () => 'Nothing to say.'),
   taskTidier: () => tidiers.task ?? (async (t) => ({ title: t.title, notes: null, subtasks: [] })),
   tidier: () => tidiers.tidier ?? (async () => ({ summary: 'Nothing to change.', tasks: [], removals: [] })),
   planner: () =>
@@ -67,13 +69,14 @@ async function setup(
     publicUrl?: string;
     ai?: Ai;
     aiKey?: string;
+    now?: () => Date;
   } = {},
 ) {
   const db = openDatabase(':memory:');
   const auth = new AuthStore(db);
   if (options.password !== false) await auth.setPassword(PASSWORD);
   const settings = new SettingsStore(db);
-  const service = new TaskService(db);
+  const service = new TaskService(db, options.now ? { now: options.now } : {});
   const app = createApp({
     service,
     auth,
@@ -451,10 +454,10 @@ describe('settings', () => {
     const seen: { text: string; today: string; projects: string[] }[] = [];
     const quick: QuickAddReader = async (text, context) => {
       seen.push({ text, ...context });
-      return [
+      return { kind: 'tasks', tasks: [
         { title: 'Book the MOT', project: 'Car', dueDate: '2026-12-04', notes: null, subtasks: [], atTop: true },
         { title: 'Fix the tap', project: null, dueDate: null, notes: 'The mixer one', subtasks: ['Buy a washer kit'], atTop: false },
-      ];
+      ] };
     };
     const { browser, service } = await setup({ ai: fakeAi(async () => ({ inbox: [], projects: [] }), quick), aiKey: GOOD_KEY });
     await browser('POST', '/api/login', { password: PASSWORD });
@@ -498,6 +501,57 @@ describe('settings', () => {
 
     tasks[0].title = ' ';
     assert.equal((await browser('POST', '/api/quick-add/confirm', { tasks })).status, 400);
+  });
+
+  it('answers a question typed in the add-task bar from the lists, changing nothing', async () => {
+    let clock = Date.parse('2026-11-24T10:00:00Z');
+    const found: Parameters<Parameters<Asker>[1]['find']>[0][] = [];
+    let results: ReturnType<Parameters<Asker>[1]['find']>[] = [];
+    let seenProjects: unknown = null;
+    const asker: Asker = async (question, context) => {
+      seenProjects = context.projects;
+      for (const q of [
+        { statuses: ['done' as const], completedFrom: '2026-11-23', completedTo: '2026-11-29' },
+        { dueFrom: '2026-12-01', dueTo: '2027-01-01' },
+        { project: 'garden' },
+        { project: 'Nope' },
+      ]) {
+        found.push(q);
+        results.push(context.find(q));
+      }
+      return `You asked: ${question}`;
+    };
+    const quick: QuickAddReader = async () => ({ kind: 'question' });
+    const { browser: call, service } = await setup({
+      ai: fakeAi(async () => ({ inbox: [], projects: [] }), quick, { asker }),
+      aiKey: GOOD_KEY,
+      now: () => new Date(clock),
+    });
+
+    const garden = service.createProject({ name: 'Garden' }, 'web');
+    const bulbs = service.createTask({ title: 'Plant bulbs', projectId: garden.id }, 'web');
+    service.createTask({ title: 'Buy compost', projectId: garden.id, parentId: bulbs.id }, 'web');
+    const mow = service.createTask({ title: 'Mow', projectId: garden.id }, 'web');
+    service.updateTask(mow.id, { status: 'done' }, 'web');
+    clock = Date.parse('2026-12-02T10:00:00Z');
+    service.createTask({ title: 'Renew passport', dueDate: '2026-12-20' }, 'web');
+    service.createTask({ title: 'Tax return', dueDate: '2027-01-31' }, 'web');
+    const before = service.listTasks({}).length;
+
+    await call('POST', '/api/login', { password: PASSWORD });
+    const read = await call('POST', '/api/quick-add/read', { text: 'what did I get done last week?', today: '2026-12-02' });
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body, { readBy: 'claude', notice: null, tasks: [], answer: 'You asked: what did I get done last week?' });
+    assert.deepEqual(seenProjects, [{ name: 'Garden', status: 'active', targetDate: null, openTasks: 2 }]);
+    assert.deepEqual(results[0]!.map((t) => [t.title, t.doneOn]), [['Mow', '2026-11-24']], 'done last week');
+    assert.deepEqual(results[1]!.map((t) => t.title), ['Renew passport'], 'due within the month');
+    assert.deepEqual(
+      results[2]!.map((t) => [t.title, t.stepOf]),
+      [['Plant bulbs', null], ['Buy compost', 'Plant bulbs']],
+      'open tasks by project, with their steps',
+    );
+    assert.deepEqual(results[3], [], 'an unknown project finds nothing');
+    assert.equal(service.listTasks({}).length, before, 'answering changes nothing');
   });
 
   it("falls back to the add-task bar's rules, and says so, when Claude can't read it", async () => {

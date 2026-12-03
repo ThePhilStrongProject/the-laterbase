@@ -34,7 +34,11 @@ directly in a chat, and its changes land in History to undo.)
   listed several) and shows it as an editable card under the bar
   (`POST /api/quick-add/read`). "Add" sends the checked tasks to
   `POST /api/quick-add/confirm`, one undoable change; "Add as typed" uses the
-  plain #tag rules. Without a key, Enter adds straight away as before. The
+  plain #tag rules. If what was typed is a question about the lists ("what did
+  I get done last week?", "what's due this month?"), Claude answers it instead,
+  in a card under the bar: it searches the tasks with a read-only `find_tasks`
+  tool (text, project, status, due and done dates) and can't change anything;
+  "Add it as a task instead" covers a wrong guess. Without a key, Enter adds straight away as before. The
   separate "Add task" button, and the + on each list, open the full form.
 - **Plan**: one button in a project's sheet, or a task's (for the
   task and its steps). A new project can go straight into it ("Create and

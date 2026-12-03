@@ -73,6 +73,11 @@ export class TaskService {
     return localDate(this.#now(), this.#timeZone());
   }
 
+  /** The day (YYYY-MM-DD) a stored timestamp falls on, where the person is. */
+  dayOf(at: string): string {
+    return localDate(new Date(at), this.#timeZone());
+  }
+
   // ---- Projects -------------------------------------------------------------
 
   listProjects(options: { statuses?: ProjectStatus[] } = {}): Project[] {

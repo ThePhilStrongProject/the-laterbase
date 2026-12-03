@@ -623,15 +623,47 @@ function Sidebar({ view, setView, board, onJump, toggle, onLogout, onPrioritise 
 // ---- Quick add ---------------------------------------------------------------
 
 /**
+ * Claude's answer as text: paragraphs, "- " bullet lines and **bold**, nothing else.
+ * Built as elements (never HTML), so whatever Claude writes stays text.
+ */
+function AnswerText({ text }) {
+  const inline = (line) =>
+    line.split(/(\*\*[^*]+\*\*)/g).map((part) => (/^\*\*[^*]+\*\*$/.test(part) ? html`<strong>${part.slice(2, -2)}</strong>` : part));
+  const blocks = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trimEnd();
+    const bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
+    const last = blocks.at(-1);
+    if (!line.trim()) blocks.push(null);
+    else if (bullet) {
+      if (last?.kind === 'list') last.items.push(bullet[1]);
+      else blocks.push({ kind: 'list', items: [bullet[1]] });
+    } else if (last?.kind === 'para') last.lines.push(line.replace(/^#+\s*/, ''));
+    else blocks.push({ kind: 'para', lines: [line.replace(/^#+\s*/, '')] });
+  }
+  return html`<div class="answer-text">
+    ${blocks.filter(Boolean).map((b) =>
+      b.kind === 'list'
+        ? html`<ul>${b.items.map((item) => html`<li>${inline(item)}</li>`)}</ul>`
+        : html`<p>${b.lines.map((l, i) => html`${i > 0 && html`<br />`}${inline(l)}`)}</p>`,
+    )}
+  </div>`;
+}
+
+/**
  * The add-task bar. With a Claude key, Enter asks Claude to read what was typed
  * and shows its suggestion as an editable card: nothing is added until "Add".
- * Without one, Enter adds it straight away (a #tag files it under a project).
+ * A question about the lists ("what's due this month?") gets Claude's answer
+ * instead, in a card that changes nothing.
+ * Without a key, Enter adds it straight away (a #tag files it under a project).
  */
 function QuickAdd({ projects, act, ai, onNewTask }) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [suggestion, setSuggestion] = useState(null);
+  /** Claude's answer to a question typed in the bar: { question, text }. */
+  const [answer, setAnswer] = useState(null);
   const [error, setError] = useState('');
   const input = useRef(null);
 
@@ -663,13 +695,14 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
     if (!result) return;
     setText('');
     setSuggestion(null);
+    setAnswer(null);
     input.current?.focus();
   };
 
   /** Adds the text as typed, by the #tag rules. */
-  const addAsTyped = async () => {
+  const addAsTyped = async (typed = text) => {
     setBusy(true);
-    const result = await act('POST', '/api/quick-add', { text }, (r) => {
+    const result = await act('POST', '/api/quick-add', { text: typed }, (r) => {
       const where = r.project ? r.project.name : 'Inbox';
       const extra = r.unmatchedTags.length ? ` (no project called #${r.unmatchedTags[0]})` : '';
       return `Added to ${where}${extra}`;
@@ -684,8 +717,14 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
     if (!ai) return addAsTyped();
     setBusy(true);
     setError('');
+    setAnswer(null);
     try {
       const { data } = await api('POST', '/api/quick-add/read', { text, today: todayIso() });
+      if (data.answer) {
+        setAnswer({ question: text.trim(), text: data.answer });
+        setText('');
+        return;
+      }
       setSuggestion({
         readBy: data.readBy,
         notice: data.notice,
@@ -737,7 +776,7 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
 
   const count = suggestion?.tasks.filter((t) => t.title.trim()).length ?? 0;
   const hint = ai
-    ? '↵ Claude reads it and shows you before adding · #project files it'
+    ? '↵ Claude reads it and shows you before adding · #project files it · or ask about your lists'
     : '↵ adds it to the Inbox · #project files it';
 
   return html`
@@ -765,9 +804,33 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
         </button>
       </form>
       ${busy && ai && !suggestion && html`<p class="quick-hint reading-hint">Claude is reading it…</p>`}
+      ${answer &&
+      !busy &&
+      html`<section class="suggestion claude answer" aria-label="Claude's answer">
+        <div class="suggestion-head">
+          <span class="read-by claude"><${Icon} name="claude" size=${11} />Claude answers</span>
+          <span class="hint answer-question">${answer.question}</span>
+          <button
+            type="button"
+            class="icon"
+            aria-label="Dismiss"
+            onClick=${() => {
+              setAnswer(null);
+              input.current?.focus();
+            }}
+          >
+            <${Icon} name="close" />
+          </button>
+        </div>
+        <${AnswerText} text=${answer.text} />
+        <div class="row">
+          <button type="button" class="link quiet" onClick=${() => addAsTyped(answer.question)}>Add it as a task instead</button>
+        </div>
+      </section>`}
       ${error && html`<p class="error quick-error" role="alert">${error}</p>`}
-      ${!suggestion && !busy && focused && html`<p class="quick-hint">${hint}</p>`}
+      ${!suggestion && !answer && !busy && focused && html`<p class="quick-hint">${hint}</p>`}
       ${!suggestion &&
+      !answer &&
       (focused || text) &&
       projects.length > 0 &&
       html`<div class="chips" aria-label="File under project">
@@ -878,7 +941,7 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
           <button class="primary" disabled=${busy || count === 0}>
             ${busy ? 'Adding…' : count > 1 ? `Add ${count} tasks` : 'Add task'}
           </button>
-          ${suggestion.readBy === 'claude' && html`<button type="button" disabled=${busy} onClick=${addAsTyped}>Add as typed</button>`}
+          ${suggestion.readBy === 'claude' && html`<button type="button" disabled=${busy} onClick=${() => addAsTyped()}>Add as typed</button>`}
         </div>
       </form>`}
     </div>
