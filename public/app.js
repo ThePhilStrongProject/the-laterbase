@@ -69,6 +69,38 @@ function dueLabel(dueDate) {
   return { text, tone: '' };
 }
 
+const shortDate = (iso) => dayFormat.format(new Date(`${iso}T12:00:00`));
+/** Whole days from today to a date (negative once it's passed). */
+const daysUntil = (iso) => Math.round((new Date(`${iso}T12:00:00`) - new Date(`${todayIso()}T12:00:00`)) / 86_400_000);
+
+/** A project's event or deadline: "Sat 19 Dec · 16 days". */
+function targetLabel(iso) {
+  const n = daysUntil(iso);
+  const when = n === 0 ? 'today' : n === 1 ? 'tomorrow' : n > 0 ? `${n} days` : 'passed';
+  return { text: `${shortDate(iso)} · ${when}`, tone: n < 0 ? 'overdue' : n <= 7 ? 'today' : '' };
+}
+
+const REPEAT_LABELS = {
+  daily: 'Every day',
+  weekly: 'Every week',
+  fortnightly: 'Every 2 weeks',
+  monthly: 'Every month',
+  quarterly: 'Every 3 months',
+  yearly: 'Every year',
+};
+
+/** Web links in some text (notes), without trailing punctuation. */
+const linksIn = (text) => [...new Set((text.match(/https?:\/\/[^\s<>"]+/g) ?? []).map((u) => u.replace(/[.,;:!?)\]]+$/, '')))];
+const linkName = (url) => {
+  try {
+    const u = new URL(url);
+    const tail = u.pathname.split('/').filter(Boolean).at(-1);
+    return tail ? `${u.hostname} · ${decodeURIComponent(tail)}` : u.hostname;
+  } catch {
+    return url;
+  }
+};
+
 function usePersistentState(key, initial) {
   const [value, setValue] = useState(() => {
     try {
@@ -115,6 +147,13 @@ const ICON_PATHS = {
   globe: html`<circle cx="9" cy="9" r="6.5" /><path d="M2.5 9h13M9 2.5c2 2.2 2 10.8 0 13M9 2.5c-2 2.2-2 10.8 0 13" />`,
   key: html`<circle cx="6" cy="9" r="3" /><path d="M9 9h6.5M13 9v2.5M15.5 9v2" />`,
   grip: html`<circle cx="6.5" cy="4.5" r="1.1" /><circle cx="11.5" cy="4.5" r="1.1" /><circle cx="6.5" cy="9" r="1.1" /><circle cx="11.5" cy="9" r="1.1" /><circle cx="6.5" cy="13.5" r="1.1" /><circle cx="11.5" cy="13.5" r="1.1" />`,
+  flag: html`<path d="M4 16V2.5M4 3h9l-2 3.5 2 3.5H4" />`,
+  search: html`<circle cx="8" cy="8" r="5" /><path d="M11.8 11.8l3.7 3.7" />`,
+  repeat: html`<path d="M3 8V7a3 3 0 0 1 3-3h8.5M12.5 1.8L14.7 4l-2.2 2.2M15 10v1a3 3 0 0 1-3 3H3.5M5.5 16.2L3.3 14l2.2-2.2" />`,
+  snooze: html`<path d="M14.5 11.3A6.2 6.2 0 0 1 6.7 3.5a6.2 6.2 0 1 0 7.8 7.8z" />`,
+  link: html`<path d="M7.5 10.5l3-3M8.2 5.3l1.3-1.3a3 3 0 0 1 4.2 4.2l-1.3 1.3M9.8 12.7L8.5 14a3 3 0 0 1-4.2-4.2l1.3-1.3" />`,
+  theme: html`<circle cx="9" cy="9" r="6.5" /><path d="M9 2.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" />`,
+  bell: html`<path d="M4.5 12.5V8a4.5 4.5 0 0 1 9 0v4.5l1.5 1.5H3zM7.5 16a1.6 1.6 0 0 0 3 0" />`,
   database: html`<ellipse cx="9" cy="4.5" rx="5.5" ry="2" /><path d="M3.5 4.5v9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-9M3.5 9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" />`,
 };
 
@@ -126,6 +165,9 @@ const Icon = ({ name, size = 18 }) =>
 
 const Wordmark = ({ tag = 'p' }) =>
   html`<${tag} class="wordmark"><span class="the">The</span><span>Laterbase<span class="dot">.</span></span></${tag}>`;
+
+/** The Inbox only shows when something in it still needs filing; an empty one stays out of the way. */
+const inboxHasTasks = (board) => board.inbox.some((t) => t.status === 'open' || t.status === 'deferred');
 
 // ---- App ---------------------------------------------------------------------
 
@@ -205,7 +247,12 @@ function Main({ onLogout }) {
   const [board, setBoard] = useState(null);
   const [allProjects, setAllProjects] = useState([]);
   const [error, setError] = useState('');
-  const [view, setView] = useState('tasks');
+  // A reminder notification opens the app at /#clarity.
+  const [view, setView] = useState(() => {
+    if (location.hash !== '#clarity') return 'tasks';
+    history.replaceState(null, '', location.pathname);
+    return 'clarity';
+  });
   const [showFinished, setShowFinished] = usePersistentState('laterbase.showFinished', false);
   const [collapsed, setCollapsed] = usePersistentState('laterbase.collapsed', {});
   const [openTaskId, setOpenTaskId] = useState(null);
@@ -219,7 +266,7 @@ function Main({ onLogout }) {
   const [toast, setToast] = useState(null);
 
   // Whether Claude can help (a key is set): checked again whenever the board shows.
-  const onBoard = view === 'tasks' || view === 'clarity';
+  const onBoard = view === 'tasks' || view === 'clarity' || view === 'search';
   useEffect(() => {
     if (!onBoard) return;
     api('GET', '/api/settings').then(
@@ -421,10 +468,6 @@ function Main({ onLogout }) {
       </header>
 
       <${Sidebar}
-        onNewTask=${() => {
-          setView('tasks');
-          openNewTask(null);
-        }}
         onPrioritise=${ai ? openPrioritise : null}
         view=${view}
         setView=${setView}
@@ -437,6 +480,8 @@ function Main({ onLogout }) {
       <div class="content">
         ${view === 'history'
           ? html`<${History} act=${act} />`
+          : view === 'search'
+          ? html`<${Search} ctx=${ctx} board=${board} />`
           : view === 'settings'
           ? html`<${SettingsPage} onLogout=${logout} onChanged=${load} />`
           : view === 'clarity'
@@ -451,14 +496,8 @@ function Main({ onLogout }) {
                 ${!board
                   ? !error && html`<p class="loading">Loading…</p>`
                   : html`
-                      <${Section}
-                        id="inbox"
-                        title="Inbox"
-                        tasks=${board.inbox}
-                        ctx=${ctx}
-                        inbox
-                        empty="Inbox clear."
-                      />
+                      ${inboxHasTasks(board) &&
+                      html`<${Section} id="inbox" title="Inbox" tasks=${board.inbox} ctx=${ctx} inbox />`}
                       <div class="projects" data-drop="project" data-list="projects">
                         ${active.map((p) => html`<${Section} key=${p.id} id=${p.id} project=${p} tasks=${p.tasks} ctx=${ctx} />`)}
                       </div>
@@ -514,15 +553,20 @@ function Main({ onLogout }) {
 const VIEWS = [
   { id: 'tasks', label: 'Tasks', icon: 'tasks' },
   { id: 'clarity', label: 'Clarity', icon: 'clarity' },
-  // On narrow phones these two show as icons only, so all four tabs fit.
+  // On narrow phones the minor ones show as icons only, so all the tabs fit.
+  // In the sidebar, Search sits with Tasks and Clarity; History and Settings at the bottom.
+  { id: 'search', label: 'Search', icon: 'search', minor: true, top: true },
   { id: 'history', label: 'History', icon: 'history', minor: true },
   { id: 'settings', label: 'Settings', icon: 'settings', minor: true },
 ];
 
 const openCount = (tasks) => tasks.filter((t) => t.status === 'open').length;
 
-/** Wide screens only (CSS hides it otherwise): the views, every list with its open count, and the board toggle. */
-function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask, onPrioritise }) {
+/**
+ * Wide screens only (CSS hides it otherwise): the main views, every list with its
+ * open count and the board toggle, and at the bottom History, Settings and sign-out.
+ */
+function Sidebar({ view, setView, board, onJump, toggle, onLogout, onPrioritise }) {
   const projects = board?.projects ?? [];
   const list = (key, name, tasks, kind) => html`<li>
     <button class=${`list-link ${kind}`} onClick=${() => onJump(key)}>
@@ -533,29 +577,30 @@ function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask, on
   </li>`;
   const active = projects.filter((p) => p.status === 'active');
   const deferred = projects.filter((p) => p.status === 'deferred');
+  // The main views sit at the top; History and Settings at the bottom.
+  const nav = (views, label) => html`<nav class="side-nav" aria-label=${label}>
+    ${views.map(
+      (v) => html`<button
+        class=${view === v.id ? 'on' : ''}
+        aria-current=${view === v.id ? 'page' : undefined}
+        onClick=${() => setView(v.id)}
+      >
+        <${Icon} name=${v.icon} />${v.label}
+      </button>`,
+    )}
+  </nav>`;
   return html`<aside class="sidebar">
     <${Wordmark} />
-    <div class="side-actions">
-      <button class="primary new-task-side" onClick=${onNewTask}><${Icon} name="plus" />Add task</button>
-      ${onPrioritise &&
-      html`<button class="ai-button" onClick=${onPrioritise}><${Icon} name="claude" size=${14} />Prioritise the week</button>`}
-    </div>
-    <nav class="side-nav" aria-label="Views">
-      ${VIEWS.map(
-        (v) => html`<button
-          class=${view === v.id ? 'on' : ''}
-          aria-current=${view === v.id ? 'page' : undefined}
-          onClick=${() => setView(v.id)}
-        >
-          <${Icon} name=${v.icon} />${v.label}
-        </button>`,
-      )}
-    </nav>
+    ${onPrioritise &&
+    html`<div class="side-actions">
+      <button class="ai-button" onClick=${onPrioritise}><${Icon} name="claude" size=${14} />Prioritise</button>
+    </div>`}
+    ${nav(VIEWS.filter((v) => !v.minor || v.top), 'Views')}
     ${board &&
     html`<nav class="side-lists" aria-label="Lists">
         <h2>Lists</h2>
         <ul>
-          ${list('inbox', 'Inbox', board.inbox, 'inbox')}
+          ${inboxHasTasks(board) && list('inbox', 'Inbox', board.inbox, 'inbox')}
           ${active.map((p) => list(String(p.id), p.name, p.tasks, 'project'))}
         </ul>
         ${deferred.length > 0 &&
@@ -563,11 +608,15 @@ function Sidebar({ view, setView, board, onJump, toggle, onLogout, onNewTask, on
           <ul class="deferred">
             ${deferred.map((p) => list(String(p.id), p.name, p.tasks, 'project'))}
           </ul>`}
-      </nav>
-      <div class="side-foot">
-        ${toggle}
+        <div class="side-toggle">${toggle}</div>
+      </nav>`}
+    <div class="side-bottom">
+      ${nav(VIEWS.filter((v) => v.minor && !v.top), 'History and settings')}
+      ${board &&
+      html`<div class="side-foot">
         <button class="link quiet" onClick=${onLogout}>Sign out of this device</button>
       </div>`}
+    </div>
   </aside>`;
 }
 
@@ -646,6 +695,7 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
           projectId: t.projectId === null ? '' : String(t.projectId),
           dueDate: t.dueDate ?? '',
           notes: t.notes,
+          atTop: t.position === 'top',
           subtasks: t.subtasks.map((title) => ({ key: nextKey(), title })),
         })),
       });
@@ -672,6 +722,7 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
         projectId: t.projectId === '' ? null : Number(t.projectId),
         dueDate: t.dueDate || null,
         notes: t.notes?.trim() ? t.notes.trim() : null,
+        position: t.atTop ? 'top' : 'bottom',
         subtasks: t.subtasks.map((s) => s.title.trim()).filter(Boolean),
       }));
     if (!tasks.length) return;
@@ -790,6 +841,10 @@ function QuickAdd({ projects, act, ai, onNewTask }) {
                   />
                 </label>
               </div>
+              <label class="toggle suggestion-top">
+                <input type="checkbox" checked=${!!t.atTop} onChange=${(e) => edit((ts) => (ts[i].atTop = e.target.checked))} />
+                Put it at the top of ${projects.find((p) => String(p.id) === t.projectId)?.name ?? 'the Inbox'}
+              </label>
               ${t.notes !== null &&
               html`<label class="suggestion-notes">
                 <span>Notes</span>
@@ -1042,6 +1097,9 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
           <${Icon} name="more" />
         </button>`}
       </div>
+      ${project?.targetDate &&
+      project.status !== 'archived' &&
+      html`<div class="section-sub"><${TargetBadge} date=${project.targetDate} /></div>`}
       ${!isCollapsed &&
       html`<ul class="tasks">
         ${tasks.length === 0 && html`<li class="empty">${empty ?? 'Nothing here.'}</li>`}
@@ -1051,10 +1109,21 @@ function Section({ id, title, project, tasks, ctx, inbox, empty, defaultCollapse
   `;
 }
 
+/** A project's event or target date, with a countdown. */
+function TargetBadge({ date }) {
+  const t = targetLabel(date);
+  return html`<span class=${`badge target ${t.tone}`} title="Event or target date">${t.text}</span>`;
+}
+
 function Check({ task, act }) {
   const done = task.status === 'done';
   const toggle = () =>
-    act('PATCH', `/api/tasks/${task.id}`, { status: done ? 'open' : 'done' }, done ? 'Reopened' : `Done: ${task.title}`);
+    act(
+      'PATCH',
+      `/api/tasks/${task.id}`,
+      { status: done ? 'open' : 'done' },
+      done ? 'Reopened' : task.repeat && task.parentId === null ? `Done: ${task.title} · next one added` : `Done: ${task.title}`,
+    );
   return html`<button
     class=${`check ${done ? 'done' : ''}`}
     role="checkbox"
@@ -1064,7 +1133,8 @@ function Check({ task, act }) {
   ></button>`;
 }
 
-function TaskRow({ task, ctx, inbox, sub, sortable }) {
+/** `where` labels the row with the list it's from, where it's shown outside that list. */
+function TaskRow({ task, ctx, inbox, sub, sortable, where }) {
   const due = task.dueDate ? dueLabel(task.dueDate) : null;
   const subtasks = task.subtasks ?? [];
   const fileTo = (e) => {
@@ -1072,11 +1142,13 @@ function TaskRow({ task, ctx, inbox, sub, sortable }) {
     const project = ctx.allProjects.find((p) => p.id === projectId);
     ctx.act('PATCH', `/api/tasks/${task.id}`, { projectId }, `Moved to ${project?.name}`);
   };
-  const hasMeta = task.status === 'deferred' || due || task.notes;
+  const priority = task.priority != null && task.status !== 'done' && task.status !== 'dropped';
+  const snoozed = task.status === 'deferred';
+  const hasMeta = priority || snoozed || due || task.notes || task.waitingOn || task.repeat;
   const selected = ctx.openTaskId === task.id;
   return html`
     <li
-      class=${`task ${task.status} ${sub ? 'sub' : ''} ${selected ? 'selected' : ''}`}
+      class=${`task ${task.status} ${sub ? 'sub' : ''} ${selected ? 'selected' : ''} ${priority ? 'priority' : ''}`}
       data-drag=${sortable ? (sub ? `sub-${task.parentId}` : 'task') : undefined}
       data-id=${task.id}
     >
@@ -1085,12 +1157,17 @@ function TaskRow({ task, ctx, inbox, sub, sortable }) {
         html`<${Grip} label=${`Move ${task.title}`} onDrop=${(list, ids) => ctx.reorderTasks(list, ids, task.parentId)} />`}
         <${Check} task=${task} act=${ctx.act} />
         <button class="title" aria-current=${selected ? 'true' : undefined} onClick=${() => ctx.setOpenTaskId(task.id)}>
+          ${where && html`<span class="list-from">${where}</span>`}
           <span class="title-text">${task.title}</span>
           ${hasMeta &&
           html`<span class="badges">
-            ${task.status === 'deferred' && html`<span class="badge">Deferred</span>`}
+            ${priority && html`<span class="badge priority"><${Icon} name="flag" size=${11} />Priority</span>`}
+            ${snoozed &&
+            html`<span class="badge snoozed"><${Icon} name="snooze" size=${11} />${task.deferUntil ? `Until ${shortDate(task.deferUntil)}` : 'Snoozed'}</span>`}
+            ${task.waitingOn && html`<span class="badge waiting">Waiting on ${task.waitingOn}</span>`}
             ${due && html`<span class=${`badge due ${due.tone}`}>${due.text}</span>`}
-            ${task.notes && html`<span class="badge">Notes</span>`}
+            ${task.repeat && html`<span class="badge"><${Icon} name="repeat" size=${11} />${REPEAT_LABELS[task.repeat]}</span>`}
+            ${task.notes && html`<span class="badge">${linksIn(task.notes).length ? 'Links' : 'Notes'}</span>`}
           </span>`}
         </button>
         ${inbox &&
@@ -1317,11 +1394,8 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
   const [subtasks, setSubtasks] = useState(knownTask?.subtasks ?? []);
   const [form, setForm] = useState(null);
   const [newSub, setNewSub] = useState('');
-  // Claude's tidy-up of this task and its sub-tasks, once asked for.
-  const [review, setReview] = useState(null);
-  const [tidyBusy, setTidyBusy] = useState(false);
-  const [tidyError, setTidyError] = useState('');
   const [planning, setPlanning] = useState(false);
+  const [snoozing, setSnoozing] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -1332,6 +1406,8 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
         notes: data.notes,
         dueDate: data.dueDate ?? '',
         projectId: data.projectId === null ? '' : String(data.projectId),
+        waitingOn: data.waitingOn ?? '',
+        repeat: data.repeat ?? '',
       });
       if (data.parentId === null) {
         const subs = await api('GET', `/api/tasks?parentId=${data.id}&status=open,deferred,done`);
@@ -1354,7 +1430,9 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     form.title !== task.title ||
     form.notes !== task.notes ||
     form.dueDate !== (task.dueDate ?? '') ||
-    form.projectId !== (task.projectId === null ? '' : String(task.projectId));
+    form.projectId !== (task.projectId === null ? '' : String(task.projectId)) ||
+    form.waitingOn !== (task.waitingOn ?? '') ||
+    form.repeat !== (task.repeat ?? '');
 
   const save = async (e) => {
     e.preventDefault();
@@ -1364,26 +1442,35 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     if (form.dueDate !== (task.dueDate ?? '')) patch.dueDate = form.dueDate || null;
     const projectId = form.projectId === '' ? null : Number(form.projectId);
     if (projectId !== task.projectId) patch.projectId = projectId;
+    if (form.waitingOn !== (task.waitingOn ?? '')) patch.waitingOn = form.waitingOn.trim();
+    if (form.repeat !== (task.repeat ?? '')) patch.repeat = form.repeat || null;
     const saved = await ctx.act('PATCH', `/api/tasks/${task.id}`, patch, 'Saved');
     if (saved) onClose();
-  };
-
-  const askClaude = async () => {
-    setTidyBusy(true);
-    setTidyError('');
-    try {
-      const { data } = await api('POST', '/api/ai/tidy', { taskId: task.id, today: todayIso() });
-      setReview(toReview(data));
-    } catch (err) {
-      setTidyError(err.message);
-    } finally {
-      setTidyBusy(false);
-    }
   };
 
   const setStatus = async (status, message) => {
     const saved = await ctx.act('PATCH', `/api/tasks/${task.id}`, { status }, message);
     if (saved) onClose();
+  };
+
+  /** until: a date, or null for "until I bring it back". */
+  const snooze = async (until, waitingOn) => {
+    const body = { status: 'deferred', deferUntil: until };
+    if (waitingOn !== (task.waitingOn ?? '')) body.waitingOn = waitingOn;
+    const label = until ? `Snoozed until ${shortDate(until)}` : 'Snoozed';
+    const saved = await ctx.act('PATCH', `/api/tasks/${task.id}`, body, label);
+    if (saved) onClose();
+  };
+
+  const togglePriority = async () => {
+    const prioritised = task.priority == null;
+    const saved = await ctx.act(
+      'PATCH',
+      `/api/tasks/${task.id}`,
+      { prioritised },
+      prioritised ? `Prioritised: ${task.title}` : 'Priority removed',
+    );
+    if (saved) setTask({ ...task, priority: saved.priority ?? null });
   };
 
   const addSub = async (e) => {
@@ -1402,23 +1489,7 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
 
   const where = ctx.allProjects.find((p) => p.id === task.projectId)?.name ?? 'Inbox';
   const subsDone = subtasks.filter((s) => s.status === 'done').length;
-
-  if (review) {
-    return html`<${Sheet} title=${`Tidy · ${task.title}`} onClose=${onClose}>
-      <${ProposalReview}
-        review=${review}
-        setReview=${setReview}
-        target=${{ kind: 'task', id: task.id, name: task.title }}
-        act=${ctx.act}
-        done="Tidied"
-        onDone=${() => {
-          setReview(null);
-          refresh();
-        }}
-        onDiscard=${() => setReview(null)}
-      />
-    </${Sheet}>`;
-  }
+  const links = linksIn(form.notes);
 
   if (planning) {
     return html`<${Sheet} title=${`Plan · ${task.title}`} onClose=${onClose}>
@@ -1434,17 +1505,29 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     </${Sheet}>`;
   }
 
+  if (snoozing) {
+    return html`<${Sheet} title=${`Snooze · ${task.title}`} onClose=${onClose}>
+      <${SnoozeForm} task=${task} onSnooze=${snooze} onCancel=${() => setSnoozing(false)} />
+    </${Sheet}>`;
+  }
+
   return html`<${Sheet} title=${`${parent ? 'Sub-task' : 'Task'} · ${where}`} onClose=${onClose}>
     ${ctx.ai &&
     !parent &&
     html`<div class="ai-actions">
-      <${AiButton} busy=${tidyBusy} disabled=${dirty} onClick=${askClaude}>Tidy</${AiButton}>
-      <${AiButton} disabled=${tidyBusy || dirty} onClick=${() => setPlanning(true)}>Plan steps</${AiButton}>
+      <${AiButton} disabled=${dirty} onClick=${() => setPlanning(true)}>Plan</${AiButton}>
     </div>`}
-    ${tidyError && html`<p class="error" role="alert">${tidyError}</p>`}
     <form class="task-form" onSubmit=${save}>
       <label>Title <input type="text" class="title-input" required ...${field('title')} /></label>
       <label>Notes <textarea rows="3" ...${field('notes')}></textarea></label>
+      ${links.length > 0 &&
+      html`<ul class="note-links" aria-label="Links in the notes">
+        ${links.map(
+          (url) => html`<li>
+            <a href=${url} target="_blank" rel="noopener noreferrer"><${Icon} name="link" size=${14} />${linkName(url)}</a>
+          </li>`,
+        )}
+      </ul>`}
       <div class="two">
         <label>Due <input type="date" ...${field('dueDate')} /></label>
         <label
@@ -1457,6 +1540,21 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
           </select>
         </label>
       </div>
+      <div class="two">
+        <label
+          >Waiting on
+          <input type="text" placeholder="Who or what" maxlength="200" ...${field('waitingOn')} />
+        </label>
+        ${!parent &&
+        html`<label
+          >Repeats
+          <select ...${field('repeat')}>
+            <option value="">Never</option>
+            ${Object.entries(REPEAT_LABELS).map(([v, label]) => html`<option value=${v}>${label}</option>`)}
+          </select>
+        </label>`}
+      </div>
+      ${form.repeat && html`<p class="hint">When it's done, the next one is added, due ${REPEAT_LABELS[form.repeat].toLowerCase().replace('every ', '')} after this one.</p>`}
       ${parent && html`<p class="hint">Moving a sub-task to another project takes it out of its parent task.</p>`}
       <div class="actions">
         <span class="meta">${dirty ? 'Unsaved changes' : ''}</span>
@@ -1467,13 +1565,30 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
     <div class="status-actions">
       ${task.status === 'open'
         ? html`
-            <button class="done" onClick=${() => setStatus('done', `Done: ${task.title}`)}><${Icon} name="tick" size=${16} />Done</button>
-            <button onClick=${() => setStatus('deferred', 'Deferred')}>Defer</button>
+            <button class="done" onClick=${() => setStatus('done', task.repeat ? `Done: ${task.title} · next one added` : `Done: ${task.title}`)}>
+              <${Icon} name="tick" size=${16} />Done
+            </button>
+            <button disabled=${dirty} onClick=${() => setSnoozing(true)}><${Icon} name="snooze" size=${15} />Snooze</button>
             <button class="danger" onClick=${() => setStatus('dropped', 'Dropped')}>Drop</button>
           `
+        : task.status === 'deferred'
+        ? html`<span class="badge snoozed">${task.deferUntil ? `Until ${shortDate(task.deferUntil)}` : 'Snoozed'}</span>
+            <button disabled=${dirty} onClick=${() => setSnoozing(true)}>Change</button>
+            <button onClick=${() => setStatus('open', 'Back on the list')}>Wake now</button>`
         : html`<span class="badge">${task.status}</span>
             <button onClick=${() => setStatus('open', 'Reopened')}>Reopen</button>`}
     </div>
+    ${(task.status === 'open' || task.status === 'deferred') &&
+    html`<button
+      class=${`priority-toggle ${task.priority != null ? 'on' : ''}`}
+      aria-pressed=${task.priority != null ? 'true' : 'false'}
+      onClick=${togglePriority}
+    >
+      <${Icon} name="flag" size=${16} />
+      ${task.priority != null
+        ? html`<span>Prioritised<small>Top of Clarity · tap to remove</small></span>`
+        : html`<span>Prioritise this<small>Puts it at the top of Clarity; its place in Tasks stays the same</small></span>`}
+    </button>`}
 
     ${!parent &&
     html`<div class="subtask-editor">
@@ -1511,34 +1626,80 @@ function TaskSheet({ taskId, knownTask, ctx, onClose }) {
   </${Sheet}>`;
 }
 
+/**
+ * Snooze: the task leaves your lists until a day (or until you bring it back),
+ * optionally noting who or what it's waiting on. On the day it comes back by
+ * itself, and the morning reminder says so.
+ */
+function SnoozeForm({ task, onSnooze, onCancel }) {
+  const today = todayIso();
+  const [until, setUntil] = useState(task.deferUntil ?? '');
+  const [waitingOn, setWaitingOn] = useState(task.waitingOn ?? '');
+  const nextMonday = addDays(today, ((8 - new Date(`${today}T12:00:00`).getDay()) % 7) || 7);
+  const choices = [
+    ['Tomorrow', addDays(today, 1)],
+    ['Next week', nextMonday],
+    ['In 2 weeks', addDays(today, 14)],
+    ['Next month', addDays(today, 30)],
+  ];
+  const submit = (e) => {
+    e.preventDefault();
+    onSnooze(until || null, waitingOn.trim());
+  };
+  return html`<form class="stack snooze" onSubmit=${submit}>
+    <p class="hint">
+      It leaves Clarity and fades in your lists until then, then comes back by itself, so you can forget about it till it
+      matters.
+    </p>
+    <div class="chips">
+      ${choices.map(
+        ([label, date]) => html`<button
+          type="button"
+          class=${until === date ? 'chip on' : 'chip'}
+          aria-pressed=${until === date}
+          onClick=${() => setUntil(date)}
+        >
+          ${label}<small>${shortDate(date)}</small>
+        </button>`,
+      )}
+      <button type="button" class=${until === '' ? 'chip on' : 'chip'} aria-pressed=${until === ''} onClick=${() => setUntil('')}>
+        Someday<small>until I wake it</small>
+      </button>
+    </div>
+    <label>Or pick a day <input type="date" min=${addDays(today, 1)} value=${until} onInput=${(e) => setUntil(e.target.value)} /></label>
+    <label
+      >Waiting on (optional)
+      <input type="text" maxlength="200" placeholder="e.g. Sarah, the PCB order" value=${waitingOn} onInput=${(e) => setWaitingOn(e.target.value)} />
+    </label>
+    <div class="row">
+      <button class="primary"><${Icon} name="snooze" size=${15} />${until ? `Snooze until ${shortDate(until)}` : 'Snooze'}</button>
+      <button type="button" onClick=${onCancel}>Cancel</button>
+    </div>
+  </form>`;
+}
+
 function ProjectSheet({ project, act, ai, startPlanning, onClose }) {
   const [name, setName] = useState(project?.name ?? '');
-  const [tidy, setTidy] = useState(null);
-  const [tidyBusy, setTidyBusy] = useState(false);
+  const [target, setTarget] = useState(project?.targetDate ?? '');
   const [planning, setPlanning] = useState(!!startPlanning && ai);
-  const [error, setError] = useState('');
   if (!project) return null;
   const patch = async (body, message) => {
     const saved = await act('PATCH', `/api/projects/${project.id}`, body, message);
     if (saved) onClose();
   };
-  const askClaude = async () => {
-    setTidyBusy(true);
-    setError('');
-    try {
-      const { data } = await api('POST', '/api/ai/tidy', { projectId: project.id, today: todayIso() });
-      setTidy(toReview(data));
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setTidyBusy(false);
-    }
+  const dirty = name.trim() !== project.name || target !== (project.targetDate ?? '');
+  const save = (e) => {
+    e.preventDefault();
+    const body = {};
+    if (name.trim() !== project.name) body.name = name.trim();
+    if (target !== (project.targetDate ?? '')) body.targetDate = target || null;
+    patch(body, 'Saved');
   };
 
   if (planning) {
     return html`<${Sheet} title=${`Plan · ${project.name}`} onClose=${onClose}>
       <${PlanFlow}
-        target=${{ kind: 'project', id: project.id, name: project.name }}
+        target=${{ kind: 'project', id: project.id, name: project.name, targetDate: project.targetDate }}
         act=${act}
         onDone=${onClose}
         onCancel=${startPlanning ? onClose : () => setPlanning(false)}
@@ -1546,43 +1707,23 @@ function ProjectSheet({ project, act, ai, startPlanning, onClose }) {
     </${Sheet}>`;
   }
 
-  if (tidy) {
-    return html`<${Sheet} title=${`Tidy · ${project.name}`} onClose=${onClose}>
-      <${ProposalReview}
-        review=${tidy}
-        setReview=${setTidy}
-        target=${{ kind: 'project', id: project.id, name: project.name }}
-        act=${act}
-        done="Tidied"
-        onDone=${onClose}
-        onDiscard=${() => setTidy(null)}
-      />
-    </${Sheet}>`;
-  }
-
   return html`<${Sheet} title="Project" onClose=${onClose}>
     ${ai &&
     project.status !== 'archived' &&
-    html`<div class="stack">
-      <div class="ai-actions">
-        <${AiButton} busy=${tidyBusy} onClick=${askClaude}>Tidy</${AiButton}>
-        <${AiButton} disabled=${tidyBusy} onClick=${() => setPlanning(true)}>Plan</${AiButton}>
-      </div>
-      <p class="hint">
-        <strong>Tidy</strong> rewords, regroups, merges, splits and clears out what's there. <strong>Plan</strong>
-        adds what's missing and reworks what's there to fit. You check every change before it's made.
-      </p>
+    html`<div class="ai-actions">
+      <${AiButton} disabled=${dirty} onClick=${() => setPlanning(true)}>Plan</${AiButton}>
     </div>`}
-    ${error && html`<p class="error" role="alert">${error}</p>`}
-    <form
-      class="inline-form"
-      onSubmit=${(e) => {
-        e.preventDefault();
-        patch({ name }, 'Renamed');
-      }}
-    >
-      <input type="text" aria-label="Project name" value=${name} onInput=${(e) => setName(e.target.value)} />
-      <button class="primary" disabled=${!name.trim() || name === project.name}>Rename</button>
+    <form class="task-form" onSubmit=${save}>
+      <label>Name <input type="text" required value=${name} onInput=${(e) => setName(e.target.value)} /></label>
+      <label
+        >Event or target date (optional)
+        <input type="date" value=${target} onInput=${(e) => setTarget(e.target.value)} />
+      </label>
+      <p class="hint">A date the whole project works towards, like an event or a launch. It shows with a countdown, and Claude plans back from it.</p>
+      <div class="actions">
+        <span class="meta">${dirty ? 'Unsaved changes' : ''}</span>
+        <button class="primary" disabled=${!dirty || !name.trim()}>Save</button>
+      </div>
     </form>
     <div class="status-actions">
       ${project.status !== 'active' && html`<button onClick=${() => patch({ status: 'active' }, 'Reactivated')}>Make active</button>`}
@@ -1597,10 +1738,11 @@ function ProjectSheet({ project, act, ai, startPlanning, onClose }) {
 }
 
 /**
- * Plan with Claude: an optional goal, Claude's questions if it has any (each
- * can be skipped), then the plan as an editable preview. For a project it
- * plans new tasks with sub-tasks; for a task, its steps. Nothing is added
- * until "Add".
+ * Plan, the one way in to Claude's help with a project or task.
+ * With a goal: Claude's questions if it has any (each can be skipped), then a
+ * plan that adds what's missing (for a project, new tasks with steps; for a
+ * task, its steps) and reworks what's there to fit. With no goal: a tidy-up of
+ * what's there. Either way an editable preview; nothing changes until "Apply".
  */
 function PlanFlow({ target, act, onDone, onCancel }) {
   const [stage, setStage] = useState('goal'); // goal → asking → questions → planning → preview
@@ -1625,8 +1767,23 @@ function PlanFlow({ target, act, onDone, onCancel }) {
     }
   };
 
+  /** No goal: tidy what's there instead of planning more. */
+  const tidy = async () => {
+    setStage('planning');
+    setError('');
+    try {
+      const { data } = await api('POST', '/api/ai/tidy', { ...base, today: todayIso() });
+      setPlan(toReview(data));
+      setStage('preview');
+    } catch (err) {
+      setError(err.message);
+      setStage('goal');
+    }
+  };
+
   const askQuestions = async (e) => {
     e.preventDefault();
+    if (!goal.trim()) return tidy();
     setStage('asking');
     setError('');
     try {
@@ -1650,7 +1807,7 @@ function PlanFlow({ target, act, onDone, onCancel }) {
 
   if (stage === 'goal') {
     return html`<form class="stack plan" onSubmit=${askQuestions}>
-      <label class="label" for="plan-goal">What should the plan cover? (optional)</label>
+      <label class="label" for="plan-goal">What do you want to get done? (optional)</label>
       <textarea
         id="plan-goal"
         rows="3"
@@ -1660,12 +1817,14 @@ function PlanFlow({ target, act, onDone, onCancel }) {
         onInput=${(e) => setGoal(e.target.value)}
       ></textarea>
       <p class="hint">
-        Claude ${forProject ? 'plans new tasks and their steps' : 'plans the steps'}, asking a few questions first if it
-        needs to. You'll see the plan, and can change it, before anything is added.
+        With a goal, Claude ${forProject ? 'plans the tasks and steps to get there' : 'plans the steps'}, asking a few
+        questions first if it needs to${target.targetDate ? `, and works back from ${shortDate(target.targetDate)}` : ''}.
+        Leave it blank and Claude tidies what's there instead: clearer names, duplicates merged, old tasks cleared out.
+        You'll see every change, and can edit it, before anything happens.
       </p>
       ${errorLine}
       <div class="row">
-        <button class="ai-button"><${Icon} name="claude" size=${14} />Next</button>
+        <button class="ai-button"><${Icon} name="claude" size=${14} />${goal.trim() ? 'Next' : 'Tidy what’s there'}</button>
         <button type="button" onClick=${onCancel}>Cancel</button>
       </div>
     </form>`;
@@ -1722,7 +1881,7 @@ function PlanFlow({ target, act, onDone, onCancel }) {
     setReview=${setPlan}
     target=${target}
     act=${act}
-    done="Planned"
+    done=${goal.trim() ? 'Planned' : 'Tidied'}
     onDone=${onDone}
     onDiscard=${onCancel}
     context=${{ goal, answers: answers().filter((a) => a.answer.trim()) }}
@@ -1766,6 +1925,7 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
     if (item.notes != null && item.notes.trim() !== item.before.notes.trim()) {
       out.push(html`<span class="badge changed">${item.before.notes.trim() ? 'New description' : 'Described'}</span>`);
     }
+    if (item.dueDate && item.dueDate !== item.before.dueDate) out.push(html`<span class="badge changed">New due date</span>`);
     return out;
   };
   const was = (item) =>
@@ -1777,6 +1937,7 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
       id: t.id,
       title: t.title.trim(),
       notes: t.notes === null ? null : t.notes.trim(),
+      dueDate: t.dueDate || null,
       subtasks: t.subtasks.filter((st) => st.title.trim()).map((st) => ({ id: st.id, title: st.title.trim() })),
     }));
   const removals = review.removals.map((r) => ({ id: r.id, as: r.as }));
@@ -1853,6 +2014,11 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
           </div>
           <div class="tidy-badges">${badges(t)}</div>
           ${was(t)}
+          ${t.dueDate &&
+          html`<label class="tidy-due"
+            >Due
+            <input type="date" value=${t.dueDate} onInput=${(e) => edit((r) => (r.tasks[i].dueDate = e.target.value || null))}
+          /></label>`}
           ${t.notes !== null &&
           html`<textarea
             rows="2"
@@ -1931,51 +2097,93 @@ function ProposalReview({ review, setReview, target, act, done, onDone, onDiscar
 
 // ---- Clarity: just what needs you this week -----------------------------------------
 
-/** How far ahead Clarity looks for due dates, and how many tasks it shows from the top of each list. */
+/** How far ahead Clarity looks for due dates, and how many tasks it shows from the top of each list (the next one). */
 const CLARITY_DAYS = 7;
-const CLARITY_TOP = 3;
+const CLARITY_TOP = 1;
 
 /**
- * Only what needs attention over the next week: the top of each active list
- * (Prioritise puts the week's work there) and anything due within a week.
- * The rest of each list fades out under glass, so it's clearly there without
- * being in the way; "more" opens the list in Tasks.
+ * Only what needs attention over the next week: the priorities first, then the
+ * next task in each active list and anything due within a week (a task, one of its
+ * steps, or a snoozed task that wouldn't wake in time: a date beats "not now"). The rest of each list
+ * fades out under glass, so it's clearly there without being in the way;
+ * "more" opens the list in Tasks.
  */
 function Clarity({ board, ctx, onJump }) {
   const horizon = addDays(todayIso(), CLARITY_DAYS);
   const dueSoon = (t) => t.dueDate && t.dueDate <= horizon;
-  const lists = [
+  // Steps due soon show under their task; prioritised ones are in Priorities already.
+  const stepsDue = (t) => (t.subtasks ?? []).filter((s) => s.status === 'open' && s.priority == null && dueSoon(s));
+  const allLists = [
     { key: 'inbox', name: 'Inbox', tasks: board.inbox, inbox: true },
-    ...board.projects.filter((p) => p.status === 'active').map((p) => ({ key: String(p.id), name: p.name, tasks: p.tasks })),
-  ].map((l) => {
-    const open = l.tasks.filter((t) => t.status === 'open');
+    ...board.projects
+      .filter((p) => p.status === 'active')
+      .map((p) => ({ key: String(p.id), name: p.name, tasks: p.tasks, targetDate: p.targetDate })),
+  ];
+  // Prioritised tasks (and steps) come out of their lists and go first, in priority order:
+  // even from a deferred project, since marking it a priority says it matters now.
+  const deferredLists = board.projects
+    .filter((p) => p.status === 'deferred')
+    .map((p) => ({ key: String(p.id), name: `${p.name} (deferred)`, tasks: p.tasks }));
+  const priorities = [...allLists, ...deferredLists]
+    .flatMap((l) =>
+      l.tasks.flatMap((t) => [
+        { t, where: l.name },
+        ...(t.status === 'open' ? (t.subtasks ?? []).map((s) => ({ t: s, where: `${l.name} · ${t.title}` })) : []),
+      ]),
+    )
+    .filter(({ t }) => t.status === 'open' && t.priority != null)
+    .sort((a, b) => a.t.priority - b.t.priority);
+  const lists = allLists.map((l) => {
+    const open = l.tasks.filter((t) => t.status === 'open' && t.priority == null);
+    const due = (t) => dueSoon(t) || stepsDue(t).length > 0;
     // The Inbox is unsorted, so only what's due counts there.
-    const shown = open.filter((t, i) => dueSoon(t) || (!l.inbox && i < CLARITY_TOP));
-    return { ...l, shown, rest: open.filter((t) => !shown.includes(t)) };
+    const shown = [
+      ...open.filter((t, i) => due(t) || (!l.inbox && i < CLARITY_TOP)),
+      // A snoozed task shows only if it wouldn't wake before it's due.
+      ...l.tasks.filter(
+        (t) => t.status === 'deferred' && t.priority == null && due(t) && !(t.deferUntil && t.dueDate && t.deferUntil <= t.dueDate),
+      ),
+    ];
+    const count = l.tasks.filter((t) => t.status === 'open').length;
+    return { ...l, shown, rest: open.filter((t) => !shown.includes(t)), count };
   });
   const cards = lists.filter((l) => l.shown.length > 0);
   const inbox = lists[0];
-  // In Clarity a task's steps stay folded away: open it to see them.
-  const row = (t, inboxCard) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: [] }} ctx=${ctx} inbox=${inboxCard} />`;
+  // In Clarity a task's steps stay folded away (open it to see them), except those due soon.
+  const row = (t, inboxCard) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: stepsDue(t) }} ctx=${ctx} inbox=${inboxCard} />`;
 
   return html`
     <div class="view-head">
       <div>
         <h2 class="view-title">Clarity</h2>
         <p class="hint">
-          The top of each list, and anything due by ${dayFormat.format(new Date(`${horizon}T12:00:00`))}. Everything else
-          is still in Tasks.
+          Your priorities, the next task in each list, and anything due by ${shortDate(horizon)}. Everything else is still
+          in Tasks.
         </p>
       </div>
       ${ctx.ai &&
-      html`<button class="ai-button" onClick=${ctx.openPrioritise}><${Icon} name="claude" size=${14} />Prioritise</button>`}
+      // Phones only: on wide screens the sidebar has this button.
+      html`<button class="ai-button narrow-only" onClick=${ctx.openPrioritise}><${Icon} name="claude" size=${14} />Prioritise</button>`}
     </div>
     ${inbox.rest.length > 0 &&
+    inbox.shown.length === 0 &&
     html`<button class="inbox-nudge" onClick=${() => onJump('inbox')}>
       <span class="list-mark" aria-hidden="true"></span>${inbox.rest.length} in the Inbox to sort
     </button>`}
+    ${priorities.length > 0 &&
+    html`<section class="priority-card" aria-labelledby="priority-title">
+      <div class="clarity-head">
+        <h3 id="priority-title"><${Icon} name="flag" size=${18} />Priorities</h3>
+        <span class="count">${priorities.length}</span>
+      </div>
+      <ul class="tasks">
+        ${priorities.map(
+          ({ t, where }) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: [] }} ctx=${ctx} where=${where} />`,
+        )}
+      </ul>
+    </section>`}
     ${cards.length === 0
-      ? html`<p class="empty-view">Nothing needs you this week.</p>`
+      ? priorities.length === 0 && html`<p class="empty-view">Nothing needs you this week.</p>`
       : html`<div class="clarity-grid">
           ${cards.map(
             (l) => html`<section key=${l.key} class=${`clarity-card ${l.inbox ? 'inbox' : ''}`}>
@@ -1983,11 +2191,12 @@ function Clarity({ board, ctx, onJump }) {
                 <button class="clarity-name" onClick=${() => onJump(l.key)}>
                   <h3>${l.name}</h3>
                 </button>
-                <span class="count">${l.shown.length + l.rest.length}</span>
+                <span class="count">${l.count}</span>
                 <button class="icon" aria-label=${`Add a task to ${l.name}`} onClick=${() => ctx.openNewTask(l.inbox ? null : Number(l.key))}>
                   <${Icon} name="plus" />
                 </button>
               </div>
+              ${l.targetDate && html`<div class="clarity-sub"><${TargetBadge} date=${l.targetDate} /></div>`}
               <ul class="tasks">
                 ${l.shown.map((t) => row(t, l.inbox))}
               </ul>
@@ -2007,13 +2216,80 @@ function Clarity({ board, ctx, onJump }) {
   `;
 }
 
+// ---- Search ---------------------------------------------------------------------------
+
+/** Every task (done ones too) whose title, notes or "waiting on" match, grouped by where it lives. */
+function Search({ ctx, board }) {
+  const [q, setQ] = usePersistentState('laterbase.search', '');
+  const [results, setResults] = useState(null);
+  const [error, setError] = useState('');
+  const term = q.trim();
+  useEffect(() => {
+    if (!term) return setResults(null);
+    const timer = setTimeout(async () => {
+      try {
+        const { data } = await api('GET', `/api/tasks?q=${encodeURIComponent(term)}&status=open,deferred,done&limit=200`);
+        setResults(data);
+        setError('');
+      } catch (err) {
+        setError(err.message);
+      }
+    }, 200);
+    return () => clearTimeout(timer);
+    // board changes after every change (a tick, an edit), so the results stay current.
+  }, [term, board]);
+  const project = (id) => ctx.allProjects.find((p) => p.id === id);
+  // A step's parent: from the results, else from the board.
+  const onBoard = board ? [...board.inbox, ...board.projects.flatMap((p) => p.tasks)] : [];
+  const titleOf = (id) => results?.find((t) => t.id === id)?.title ?? onBoard.find((t) => t.id === id)?.title;
+  const input = useRef(null);
+  useEffect(() => input.current?.focus(), []);
+  const where = (t) =>
+    [project(t.projectId)?.name ?? 'Inbox', t.parentId !== null ? (titleOf(t.parentId) ?? 'a task') : null].filter(Boolean).join(' · ');
+  const open = results?.filter((t) => t.status !== 'done') ?? [];
+  const done = results?.filter((t) => t.status === 'done') ?? [];
+  return html`<main class="board search-view">
+    <div class="view-head">
+      <div>
+        <h2 class="view-title">Search</h2>
+        <p class="hint">Titles, notes and who things are waiting on, across every list, done tasks included.</p>
+      </div>
+    </div>
+    <label class="search-box">
+      <${Icon} name="search" />
+      <input
+        type="search"
+        aria-label="Search tasks"
+        placeholder="e.g. connector, Sarah, invoice"
+        ref=${input}
+        value=${q}
+        onInput=${(e) => setQ(e.target.value)}
+      />
+    </label>
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+    ${results &&
+    (results.length === 0
+      ? html`<p class="empty-view">Nothing matches “${term}”.</p>`
+      : html`${open.length > 0 &&
+          html`<ul class="tasks">
+            ${open.map((t) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: [] }} ctx=${ctx} where=${where(t)} />`)}
+          </ul>`}
+        ${done.length > 0 &&
+        html`<h2 class="group">Done</h2>
+          <ul class="tasks">
+            ${done.map((t) => html`<${TaskRow} key=${t.id} task=${{ ...t, subtasks: [] }} ctx=${ctx} where=${where(t)} />`)}
+          </ul>`}`)}
+  </main>`;
+}
+
 // ---- Prioritise the week with Claude ------------------------------------------------
 
 /**
  * Prioritise with Claude: say what needs achieving over the next week or so,
  * and Claude picks the tasks that matter most, in order, each with a reason.
- * Reorder or drop any of them; "Put these first" moves them to the top of
- * their lists (and their projects up, if ticked), as one change to undo.
+ * Reorder or drop any of them; "Make these the priorities" sets them (first in
+ * Clarity; lists keep their order), as one change to undo. Priorities they'd
+ * already marked are shown, and any Claude left out can be kept.
  */
 function PrioritiseSheet({ ctx, onClose }) {
   const [goal, setGoal] = usePersistentState('laterbase.weekGoal', '');
@@ -2035,7 +2311,7 @@ function PrioritiseSheet({ ctx, onClose }) {
     }
   };
 
-  return html`<${Sheet} title="Prioritise the week" onClose=${onClose}>
+  return html`<${Sheet} title="Prioritise" onClose=${onClose}>
     ${stage === 'thinking'
       ? html`<${Thinking}>Claude is working out your week…</${Thinking}>`
       : stage === 'review'
@@ -2058,8 +2334,8 @@ function PrioritiseSheet({ ctx, onClose }) {
             onInput=${(e) => setGoal(e.target.value)}
           ></textarea>
           <p class="hint">
-            Claude picks what matters most, in order, from all your active lists. Those go to the top of their lists, so
-            they're what Clarity shows. You'll see it all first.
+            Claude picks what matters most, in order, from all your active lists, keeping what you've already marked as a
+            priority unless it no longer fits. Those become your priorities at the top of Clarity. You'll see it all first.
           </p>
           ${error && html`<p class="error" role="alert">${error}</p>`}
           <div class="row">
@@ -2070,13 +2346,16 @@ function PrioritiseSheet({ ctx, onClose }) {
   </${Sheet}>`;
 }
 
-const toPriorities = (data) => ({ summary: data.summary, focus: data.focus.map((f) => ({ ...f, key: nextKey() })) });
+const toPriorities = (data) => ({
+  summary: data.summary,
+  focus: data.focus.map((f) => ({ ...f, key: nextKey() })),
+  earlier: data.earlier ?? [],
+});
 
 function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
   const [busy, setBusy] = useState(false);
   const [revising, setRevising] = useState(false);
   const [earlier, setEarlier] = useState([]);
-  const [reorderProjects, setReorderProjects] = useState(true);
   const move = (i, by) =>
     setReview((r) => {
       const focus = [...r.focus];
@@ -2090,12 +2369,17 @@ function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
     const ok = await act(
       'POST',
       '/api/ai/prioritise/apply',
-      { focus: review.focus.map((f) => f.id), reorderProjects },
+      { focus: review.focus.map((f) => f.id) },
       'Prioritised the week',
     );
     setBusy(false);
     if (ok) onDone();
   };
+  // Priorities they already had that aren't in the list now: they stop being priorities unless kept.
+  const leaving = review.earlier.filter((t) => !review.focus.some((f) => f.id === t.id));
+  const keep = (t) =>
+    setReview((r) => ({ ...r, focus: [...r.focus, { ...t, reason: 'You marked it a priority', wasPriority: true, key: nextKey() }] }));
+
   const revise = async (note) => {
     setRevising(true);
     try {
@@ -2118,7 +2402,8 @@ function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
       <span class="hint">${review.summary}</span>
     </div>
     <p class="hint">
-      These go to the top of their lists, in this order. Everything else keeps its order. One Undo puts it all back.
+      These become your priorities, in this order, at the top of Clarity. Your lists keep their order. One Undo puts it
+      all back.
     </p>
     <ol class="priority-list">
       ${review.focus.map((f, i) => {
@@ -2129,6 +2414,7 @@ function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
             <span class="priority-title">${f.title}</span>
             <span class="priority-meta">
               <span>${f.project ?? 'Inbox'}</span>
+              ${f.wasPriority && html`<span class="badge priority"><${Icon} name="flag" size=${11} />Already</span>`}
               ${due && html`<span class=${`badge due ${due.tone}`}>${due.text}</span>`}
             </span>
             <span class="hint">${f.reason}</span>
@@ -2152,14 +2438,22 @@ function PriorityReview({ review, setReview, goal, act, onBack, onDone }) {
         </li>`;
       })}
     </ol>
-    <label class="toggle">
-      <input type="checkbox" checked=${reorderProjects} onChange=${(e) => setReorderProjects(e.target.checked)} />
-      Move their projects up too
-    </label>
+    ${leaving.length > 0 &&
+    html`<div class="leaving">
+      <p class="hint">No longer priorities unless you keep them:</p>
+      <ul>
+        ${leaving.map(
+          (t) => html`<li key=${t.id}>
+            <span><span class="priority-title">${t.title}</span><span class="priority-meta">${t.project ?? 'Inbox'}</span></span>
+            <button onClick=${() => keep(t)}><${Icon} name="flag" size=${14} />Keep</button>
+          </li>`,
+        )}
+      </ul>
+    </div>`}
     <${ChangeIt} busy=${revising} onAsk=${revise} onBack=${earlier.length > 0 ? back : null} />
     <div class="row">
       <button class="primary" disabled=${busy || revising || review.focus.length === 0} onClick=${apply}>
-        ${busy ? 'Applying…' : 'Put these first'}
+        ${busy ? 'Applying…' : 'Make these the priorities'}
       </button>
       <button disabled=${busy || revising} onClick=${onBack}>Back</button>
       <button disabled=${busy || revising} onClick=${onDone}>Discard</button>
@@ -2402,6 +2696,7 @@ function NewTaskSheet({ projectId, ctx, onClose }) {
     title: '',
     notes: '',
     dueDate: '',
+    repeat: '',
     projectId: projectId === null ? '' : String(projectId),
   });
   const [subtasks, setSubtasks] = useState([]);
@@ -2448,6 +2743,7 @@ function NewTaskSheet({ projectId, ctx, onClose }) {
       notes: form.notes.trim() || null,
       dueDate: form.dueDate || null,
       projectId: projectIdValue,
+      repeat: form.repeat || null,
     };
     const created =
       subs.length > 0
@@ -2485,6 +2781,13 @@ function NewTaskSheet({ projectId, ctx, onClose }) {
           </select>
         </label>
       </div>
+      <label
+        >Repeats
+        <select ...${field('repeat')}>
+          <option value="">Never</option>
+          ${Object.entries(REPEAT_LABELS).map(([v, label]) => html`<option value=${v}>${label}</option>`)}
+        </select>
+      </label>
       <div class="actions">
         <span class="meta"></span>
         <button class="primary" disabled=${busy || !form.title.trim()}>${busy ? 'Adding…' : 'Add task'}</button>
@@ -3075,7 +3378,7 @@ function ConnectClaude({ settings }) {
   const [how, setHow] = useState(local ? 'code' : 'app');
   const insecure = host.protocol === 'http:' && !local;
   return html`<div class="stack">
-    <p class="label">Your Laterbase's address for Claude</p>
+    <p class="label">Address for Claude</p>
     <${CopyField} value=${url} label="Address for Claude" />
     <div class="seg" role="tablist" aria-label="Where you use Claude">
       <button role="tab" aria-selected=${how === 'app'} class=${how === 'app' ? 'on' : ''} onClick=${() => setHow('app')}>
@@ -3088,19 +3391,15 @@ function ConnectClaude({ settings }) {
     ${how === 'app'
       ? html`
           ${local &&
-          html`<p class="callout">
-            The Claude app can only reach your Laterbase once it's on your server, so connect it from there. Claude Code
-            on this computer works now.
-          </p>`}
+          html`<p class="callout">The Claude app can't reach this computer. Connect it once the Laterbase is on your server.</p>`}
           ${insecure &&
           html`<p class="callout">Claude needs an https:// address. Set up Caddy first, then open the https:// address.</p>`}
           <ol class="how">
             <li>In Claude (claude.ai or the desktop app), open <strong>Settings → Connectors</strong>.</li>
             <li>Choose <strong>Add custom connector</strong>.</li>
             <li>Name it <strong>Laterbase</strong> and paste the address above.</li>
-            <li>Click <strong>Connect</strong>. A Laterbase page opens: choose <strong>Allow</strong>.</li>
+            <li>Click <strong>Connect</strong>, then <strong>Allow</strong>.</li>
           </ol>
-          <p class="hint">It then works in Claude on your phone too. Try asking “What's on my laterbase?”</p>
         `
       : html`
           <ol class="how">
@@ -3354,81 +3653,212 @@ function ClaudeStep({ onFinish }) {
 
 // ---- Settings ----------------------------------------------------------------------
 
-const SETTINGS_SECTIONS = [
-  ['claude', 'Claude'],
-  ['import', 'Import'],
-  ['ai', 'AI help'],
-  ['password', 'Password'],
-  ['address', 'Address'],
-  ['tokens', 'Tokens'],
-  ['backup', 'Backup'],
-];
-
+/**
+ * Settings, grouped: this device, Claude, your lists, and security. Things you
+ * rarely touch are folded away behind a one-line summary.
+ */
 function SettingsPage({ onLogout, onChanged }) {
   const { settings, setSettings, error } = useSettings();
   if (error) return html`<main class="settings"><p class="error">${error}</p></main>`;
   if (!settings) return html`<main class="settings"><p class="loading">Loading…</p></main>`;
-  const head = (icon, title) => html`<div class="card-head">
+  const head = (icon, title, note) => html`<div class="card-head">
     <span class="tile"><${Icon} name=${icon} /></span>
     <h3>${title}</h3>
+    ${note && html`<span class="card-note">${note}</span>`}
   </div>`;
+  /** A card folded down to its heading and a short summary until opened. */
+  const fold = (id, icon, title, summary, body, tone = '') => html`<details class=${`card fold ${tone}`} id=${`settings-${id}`}>
+    <summary>
+      <span class="tile"><${Icon} name=${icon} /></span>
+      <span class="fold-title">${title}</span>
+      <span class="card-note">${summary}</span>
+      <span class="caret"><${Icon} name="chevron" size=${14} /></span>
+    </summary>
+    <div class="fold-body">${body}</div>
+  </details>`;
+  const ai = settings.ai;
   return html`<main class="settings">
     <h2>Settings</h2>
-    <p class="hint">How this Laterbase connects, signs in and keeps your tasks safe.</p>
-    <nav class="jump" aria-label="Settings sections">
-      ${SETTINGS_SECTIONS.map(([id, label]) => html`<a href=${`#settings-${id}`} class=${id}>${label}</a>`)}
-    </nav>
 
-    <section class="card claude" id="settings-claude">
-      ${head('claude', 'Connect Claude')}
-      <${ConnectClaude} settings=${settings} />
-      <${Connections} />
+    <h3 class="settings-group">This device</h3>
+    <section class="card" id="settings-appearance">
+      ${head('theme', 'Appearance')}
+      <${ThemePicker} />
+    </section>
+    <section class="card" id="settings-reminders">
+      ${head('bell', 'Morning reminder')}
+      <${ReminderSettings} />
     </section>
 
-    <section class="card" id="settings-import">
-      ${head('import', 'Bring in a list')}
-      <p class="hint">
-        Paste a list from Obsidian, Notes or anywhere${settings.aiImport ? ', in any format' : ''}. You'll check it
-        before anything is added, and projects you already have are reused.
-        ${!settings.aiImport &&
-        settings.ai.available &&
-        html` To paste any format, add a Claude API key under <a href="#settings-ai">AI help</a>.`}
-      </p>
-      <${ImportList} ai=${settings.aiImport} onImported=${onChanged} />
+    <h3 class="settings-group">Claude</h3>
+    ${fold(
+      'claude',
+      'claude',
+      'Connect Claude',
+      'Claude app or Claude Code',
+      html`<${ConnectClaude} settings=${settings} /><${Connections} />`,
+      'claude',
+    )}
+    ${ai.available &&
+    fold(
+      'ai',
+      'claude',
+      'Claude API key',
+      ai.keySet ? '✓ On' : 'Off: add one to use Plan and Prioritise',
+      html`<${AiKey} settings=${settings} onSaved=${setSettings} />`,
+      'claude',
+    )}
+
+    <h3 class="settings-group">Your lists</h3>
+    ${fold(
+      'import',
+      'import',
+      'Bring in a list',
+      'Paste from Obsidian, Notes…',
+      html`<${ImportList} ai=${settings.aiImport} onImported=${onChanged} />`,
+    )}
+    <section class="card row-card" id="settings-backup">
+      <span class="tile"><${Icon} name="database" /></span>
+      <div>
+        <h3>Backup</h3>
+        <p class="hint">All your tasks and history, as one file.</p>
+      </div>
+      <a class="button dark" href="/api/backup" download><${Icon} name="import" />Download</a>
     </section>
 
-    ${settings.ai.available &&
-    html`<section class="card ai" id="settings-ai">
-      ${head('claude', 'AI help')}
-      <${AiKey} settings=${settings} onSaved=${setSettings} />
-    </section>`}
+    <h3 class="settings-group">Security and access</h3>
+    ${fold('password', 'lock', 'Password', '', html`<${ChangePassword} />`)}
+    ${fold(
+      'address',
+      'globe',
+      'Web address',
+      settings.publicUrl ?? '',
+      html`<${AddressEditor} settings=${settings} onSaved=${setSettings} />`,
+    )}
+    ${fold('tokens', 'key', 'API tokens', 'For scripts', html`<${Tokens} settings=${settings} />`)}
 
-    <section class="card" id="settings-password">
-      ${head('lock', 'Password')}
-      <${ChangePassword} />
-    </section>
-
-    <section class="card" id="settings-address">
-      ${head('globe', 'Web address')}
-      <${AddressEditor} settings=${settings} onSaved=${setSettings} />
-    </section>
-
-    <section class="card" id="settings-tokens">
-      ${head('key', 'API tokens')}
-      <${Tokens} settings=${settings} />
-    </section>
-
-    <section class="card" id="settings-backup">
-      ${head('database', 'Backup')}
-      <p class="hint">
-        Download a copy of all your tasks and their history. It's a standard SQLite file, so any database tool can open
-        it.
-      </p>
-      <a class="button dark" href="/api/backup" download><${Icon} name="import" />Download a backup</a>
-    </section>
-
-    <button class="sign-out" onClick=${onLogout}>Sign out of this device</button>
+    <button class="sign-out narrow-only" onClick=${onLogout}>Sign out of this device</button>
   </main>`;
+}
+
+const THEMES = [
+  ['system', 'Match this device'],
+  ['light', 'Light'],
+  ['dark', 'Dark'],
+];
+
+/** Light, dark, or whatever the device uses. Kept on this device only (theme.js applies it on load). */
+function ThemePicker() {
+  const [theme, setTheme] = usePersistentState('laterbase.theme', 'system');
+  useEffect(() => window.laterbaseTheme?.(theme), [theme]);
+  return html`<div class="stack">
+    <div class="segmented" role="radiogroup" aria-label="Appearance">
+      ${THEMES.map(
+        ([value, label]) => html`<button
+          type="button"
+          role="radio"
+          aria-checked=${theme === value}
+          class=${theme === value ? 'on' : ''}
+          onClick=${() => setTheme(value)}
+        >
+          ${label}
+        </button>`,
+      )}
+    </div>
+  </div>`;
+}
+
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const urlBase64ToUint8Array = (b64) => {
+  const raw = atob((b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+};
+
+/**
+ * One notification each morning, on the devices you turn it on for: what's
+ * due today, overdue, back from snooze, and your priorities. Nothing is sent
+ * on a day with nothing to say.
+ */
+function ReminderSettings() {
+  const [state, setState] = useState(null);
+  const [subscription, setSubscription] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    api('GET', '/api/reminders').then(
+      (r) => setState(r.data),
+      (err) => setError(err.message),
+    );
+    if (pushSupported()) {
+      navigator.serviceWorker.ready.then((reg) => reg.pushManager.getSubscription()).then(setSubscription, () => {});
+    }
+  }, []);
+
+  const run = async (fn) => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await fn();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const turnOn = () =>
+    run(async () => {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') throw new Error('Notifications are blocked for this site. Allow them in the browser’s settings, then try again.');
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(state.publicKey) });
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const { data } = await api('POST', '/api/reminders/subscribe', { subscription: sub.toJSON(), timeZone });
+      setSubscription(sub);
+      setState(data);
+    });
+  const turnOff = () =>
+    run(async () => {
+      const { data } = await api('POST', '/api/reminders/unsubscribe', { endpoint: subscription.endpoint });
+      await subscription.unsubscribe().catch(() => {});
+      setSubscription(null);
+      setState(data);
+    });
+  const setTime = (time) =>
+    run(async () => {
+      const { data } = await api('PATCH', '/api/reminders', { time });
+      setState(data);
+    });
+  const test = () =>
+    run(async () => {
+      const { data } = await api('POST', '/api/reminders/test');
+      setMessage(data.sent ? `Sent to ${data.sent} ${data.sent === 1 ? 'device' : 'devices'}.` : 'No device got it. Turn it on here first.');
+    });
+
+  if (error && !state) return html`<p class="error">${error}</p>`;
+  if (!state) return html`<p class="loading">Loading…</p>`;
+  return html`<div class="stack">
+    <p class="hint">What's due, overdue, back from snooze, and your priorities. Quiet days are skipped.</p>
+    ${!pushSupported()
+      ? html`<p class="hint">Not available in this browser. On an iPhone, add the app to your Home Screen first.</p>`
+      : subscription
+      ? html`<div class="row">
+          <span class="status ok">On for this device</span>
+          <button disabled=${busy} onClick=${turnOff}>Turn off here</button>
+          <button disabled=${busy} onClick=${test}>Send one now</button>
+        </div>`
+      : html`<div class="row"><button class="primary" disabled=${busy} onClick=${turnOn}><${Icon} name="bell" size=${16} />Turn on for this device</button></div>`}
+    ${state.devices > 0 &&
+    html`<label class="inline-field"
+      >Send it at
+      <input type="time" value=${state.time ?? '08:00'} onChange=${(e) => e.target.value && setTime(e.target.value)} />
+      <span class="meta">${state.timeZone ?? ''} · ${state.devices} ${state.devices === 1 ? 'device' : 'devices'}</span>
+    </label>`}
+    ${message && html`<p class="hint">${message}</p>`}
+    ${error && html`<p class="error" role="alert">${error}</p>`}
+  </div>`;
 }
 
 /** The Claude API key for the app's own AI. Claude checks it before it's saved; it's never shown again. */
@@ -3462,10 +3892,7 @@ function AiKey({ settings, onSaved }) {
     }
   };
 
-  const about = html`<p class="hint">
-    With your own Claude API key, Claude can read a pasted list in any format. Whatever it reads is shown to you to
-    check and change first: nothing is added until you say so.
-  </p>`;
+  const about = html`<p class="hint">Powers Plan, Prioritise, Sort and the add-task bar. Claude only suggests; you confirm.</p>`;
 
   if (keyLocked) {
     return html`${about}
@@ -3504,8 +3931,7 @@ function AiKey({ settings, onSaved }) {
       />
       <p class="hint">
         Make one at <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">platform.claude.com</a>.
-        It's kept on your server, never shown again here, and left out of downloaded backups. Reading a list costs a
-        fraction of a penny.
+        It stays on your server and out of backups.
       </p>
       <div class="row">
         <button class="primary" disabled=${busy || !key.trim()}>${busy ? 'Checking…' : 'Check and save'}</button>
@@ -3558,7 +3984,7 @@ function ChangePassword() {
       onInput=${(e) => setCurrent(e.target.value)}
     />
     <${NewPasswordFields} password=${password} setPassword=${setPassword} again=${again} setAgain=${setAgain} />
-    <p class="hint">Changing it signs you out on your other devices and disconnects Claude, so you can reconnect fresh.</p>
+    <p class="hint">Signs out your other devices and disconnects Claude.</p>
     <button class="primary" disabled=${busy || !ready}>${busy ? 'Changing…' : 'Change password'}</button>
     ${error && html`<p class="error" role="alert">${error}</p>`}
   </form>`;
@@ -3599,8 +4025,7 @@ function Tokens({ settings }) {
 
   return html`<div class="stack">
     <p class="hint">
-      For scripts, or for Claude Code without signing in. A token can read and change your tasks, but can't change
-      settings.
+      For scripts, or Claude Code without signing in. Tokens can change tasks, not settings.
     </p>
     ${made &&
     html`<div class="new-token">

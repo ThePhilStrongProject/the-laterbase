@@ -11,6 +11,7 @@ import {
   NewProjectInput,
   NewTaskInput,
   PROJECT_STATUSES,
+  REPEATS,
   ProjectOrderInput,
   ProjectPatch,
   QuickAddInput,
@@ -18,8 +19,10 @@ import {
   TaskOrderInput,
   TaskPatch,
   type Actor,
+  type Task,
 } from './model.ts';
 import type { OAuthStore } from './oauth.ts';
+import type { Reminders } from './reminders.ts';
 import { mountOAuthAndMcp } from './oauth-routes.ts';
 import type { TaskService } from './service.ts';
 import { SetupGate, type SettingsStore } from './settings.ts';
@@ -56,6 +59,8 @@ export type AppOptions = {
   ai?: Ai;
   /** A key from the server's settings (ANTHROPIC_API_KEY); wins over one saved in the web app. */
   aiKey?: string;
+  /** The morning reminder (web push); omit to turn reminders off. */
+  reminders?: Reminders;
 };
 
 type Env = { Variables: { via: 'token' | 'session' } };
@@ -131,6 +136,8 @@ const ConfirmedTask = z.object({
   projectId: z.number().int().positive().nullable(),
   dueDate: z.iso.date().nullable().optional(),
   notes: z.string().max(10_000).nullable().optional(),
+  repeat: z.enum(REPEATS).nullable().optional(),
+  position: z.enum(['top', 'bottom']).optional(),
   subtasks: z.array(z.string().trim().min(1, 'Every sub-task needs a title').max(500)).max(50),
 });
 const QuickConfirmInput = z.strictObject({ tasks: z.array(ConfirmedTask).min(1).max(50) });
@@ -165,6 +172,7 @@ const ProposalTasks = z
       id: z.number().int().positive().nullable(),
       title: TaskTitle,
       notes: z.string().max(10_000).nullable(),
+      dueDate: z.iso.date().nullable().optional(),
       subtasks: z.array(z.object({ id: z.number().int().positive().nullable(), title: TaskTitle })).max(100),
     }),
   )
@@ -231,10 +239,9 @@ const PrioritiseInput = z
     note: ChangeNote.optional(),
   })
   .refine((i) => (i.current === undefined) === (i.note === undefined), 'Send the suggestion with what to change');
-/** The tasks to put first, most important first; and whether projects with them move up too. */
+/** The week's priorities, most important first. */
 const PrioritiseApply = z.strictObject({
   focus: z.array(z.number().int().positive()).min(1, 'Pick at least one task').max(50),
-  reorderProjects: z.boolean(),
 });
 const AiKeyInput = z.strictObject({
   key: z
@@ -522,6 +529,7 @@ export function createApp(options: AppOptions): Hono<Env> {
             dueDate: t.dueDate,
             notes: t.notes,
             subtasks: t.subtasks,
+            position: t.atTop ? 'top' : 'bottom',
           }));
           return c.json({ readBy: 'claude', notice: null, tasks });
         }
@@ -545,7 +553,14 @@ export function createApp(options: AppOptions): Hono<Env> {
       service.batch(who, () =>
         tasks.map((t) => {
           const task = service.createTask(
-            { title: t.title, projectId: t.projectId, dueDate: t.dueDate ?? null, notes: t.notes ?? undefined },
+            {
+              title: t.title,
+              projectId: t.projectId,
+              dueDate: t.dueDate ?? null,
+              notes: t.notes ?? undefined,
+              repeat: t.repeat ?? null,
+              position: t.position,
+            },
             who,
           );
           for (const title of t.subtasks) service.createTask({ title, parentId: task.id }, who);
@@ -591,11 +606,13 @@ export function createApp(options: AppOptions): Hono<Env> {
   });
 
   /** A task as Claude reads it, with its open sub-tasks. */
-  const scopeTask = (t: { id: number; title: string; notes: string; dueDate: string | null }): ScopeTask => ({
+  const scopeTask = (t: Task): ScopeTask => ({
     id: t.id,
     title: t.title,
     notes: t.notes,
     dueDate: t.dueDate,
+    waitingOn: t.waitingOn,
+    deferUntil: t.status === 'deferred' ? t.deferUntil : null,
     subtasks: openSubtasks(t.id).map((s) => ({ id: s.id, title: s.title, notes: s.notes })),
   });
 
@@ -607,7 +624,14 @@ export function createApp(options: AppOptions): Hono<Env> {
       const top = service
         .listTasks({ projectId: project.id, statuses: ['open', 'deferred'], limit: 10_000 })
         .filter((t) => t.parentId === null);
-      const scope: Scope = { kind: 'project', name: project.name, project: null, tasks: top.map(scopeTask), goal: input.goal ?? '' };
+      const scope: Scope = {
+        kind: 'project',
+        name: project.name,
+        project: null,
+        targetDate: project.targetDate,
+        tasks: top.map(scopeTask),
+        goal: input.goal ?? '',
+      };
       return { scope, projectId: project.id as number | null };
     }
     const task = service.getTask(input.taskId!);
@@ -617,6 +641,7 @@ export function createApp(options: AppOptions): Hono<Env> {
       kind: 'task',
       name: task.title,
       project: projectName(task.projectId),
+      targetDate: task.projectId === null ? null : (service.getProject(task.projectId)?.targetDate ?? null),
       tasks: [scopeTask(task)],
       goal: input.goal ?? '',
     };
@@ -624,7 +649,13 @@ export function createApp(options: AppOptions): Hono<Env> {
   };
 
   type Shape = {
-    tasks: { id: number | null; title: string; notes: string | null; subtasks: { id: number | null; title: string }[] }[];
+    tasks: {
+      id: number | null;
+      title: string;
+      notes: string | null;
+      dueDate?: string | null;
+      subtasks: { id: number | null; title: string }[];
+    }[];
     removals: { id: number; as: 'dropped' | 'done'; mergedInto?: number | null; reason?: string }[];
   };
 
@@ -664,7 +695,13 @@ export function createApp(options: AppOptions): Hono<Env> {
     const top = new Map(scope.tasks.map((t) => [t.id, t]));
     const unchanged = (t: T['tasks'][number]) => {
       const was = t.id === null ? undefined : top.get(t.id);
-      return !!was && t.subtasks.length === 0 && t.title === was.title && (t.notes === null || t.notes === was.notes);
+      return (
+        !!was &&
+        t.subtasks.length === 0 &&
+        t.title === was.title &&
+        (t.notes === null || t.notes === was.notes) &&
+        (!t.dueDate || t.dueDate === was.dueDate)
+      );
     };
     if (!strict) tasks = tasks.filter((t) => !unchanged(t));
     return { ...p, tasks: [...tasks, ...lifted], removals };
@@ -672,10 +709,13 @@ export function createApp(options: AppOptions): Hono<Env> {
 
   /** A proposal for the review screen: each existing task with how it was before. */
   const annotate = (scope: Scope, p: Shape & { summary: string }) => {
-    const before = new Map<number, { title: string; notes: string; parentId: number | null; parentTitle: string | null; subtasks: number }>();
+    type Before = { title: string; notes: string; dueDate: string | null; parentId: number | null; parentTitle: string | null; subtasks: number };
+    const before = new Map<number, Before>();
     for (const t of scope.tasks) {
-      before.set(t.id, { title: t.title, notes: t.notes, parentId: null, parentTitle: null, subtasks: t.subtasks.length });
-      for (const s of t.subtasks) before.set(s.id, { title: s.title, notes: s.notes, parentId: t.id, parentTitle: t.title, subtasks: 0 });
+      before.set(t.id, { title: t.title, notes: t.notes, dueDate: t.dueDate, parentId: null, parentTitle: null, subtasks: t.subtasks.length });
+      for (const s of t.subtasks) {
+        before.set(s.id, { title: s.title, notes: s.notes, dueDate: null, parentId: t.id, parentTitle: t.title, subtasks: 0 });
+      }
     }
     const newTitle = (id: number) =>
       p.tasks.flatMap((t) => [t, ...t.subtasks]).find((t) => t.id === id)?.title ?? before.get(id)?.title ?? null;
@@ -758,20 +798,23 @@ export function createApp(options: AppOptions): Hono<Env> {
     const { scope, projectId } = scopeFor(input);
     const { tasks, removals } = checkProposal(scope, input, true);
     const who = actor(c);
-    const edit = (id: number, title: string, notes: string | null, parentId: number | null) => {
+    const edit = (id: number, title: string, notes: string | null, parentId: number | null, dueDate?: string | null) => {
       const cur = service.getTask(id)!;
-      const patch: { title?: string; notes?: string; parentId?: number | null } = {};
+      const patch: { title?: string; notes?: string; parentId?: number | null; dueDate?: string } = {};
       if (title !== cur.title) patch.title = title;
       if (notes !== null && notes !== cur.notes) patch.notes = notes;
+      if (dueDate && dueDate !== cur.dueDate) patch.dueDate = dueDate;
       if (parentId !== cur.parentId) patch.parentId = parentId;
       if (Object.keys(patch).length > 0) service.updateTask(id, patch, who);
     };
     change(c, () =>
       service.batch(who, () => {
         // Existing top-level tasks first (a sub-task lifted out becomes its own task).
-        for (const t of tasks) if (t.id !== null) edit(t.id, t.title, t.notes, null);
+        for (const t of tasks) if (t.id !== null) edit(t.id, t.title, t.notes, null, t.dueDate);
         const parents = tasks.map(
-          (t) => t.id ?? service.createTask({ title: t.title, notes: t.notes ?? undefined, projectId }, who).id,
+          (t) =>
+            t.id ??
+            service.createTask({ title: t.title, notes: t.notes ?? undefined, projectId, dueDate: t.dueDate ?? null }, who).id,
         );
         // Then sub-tasks: those moving between parents before tasks becoming sub-tasks,
         // so a task's own sub-tasks have left it by the time it moves.
@@ -957,8 +1000,13 @@ export function createApp(options: AppOptions): Hono<Env> {
     const top = (projectId: number | 'inbox') =>
       service.listTasks({ projectId, statuses: ['open'], limit: 10_000 }).filter((t) => t.parentId === null);
     return [
-      { id: null as number | null, name: null as string | null, tasks: top('inbox') },
-      ...service.listProjects({ statuses: ['active'] }).map((p) => ({ id: p.id as number | null, name: p.name as string | null, tasks: top(p.id) })),
+      { id: null as number | null, name: null as string | null, targetDate: null as string | null, tasks: top('inbox') },
+      ...service.listProjects({ statuses: ['active'] }).map((p) => ({
+        id: p.id as number | null,
+        name: p.name as string | null,
+        targetDate: p.targetDate,
+        tasks: top(p.id),
+      })),
     ].filter((l) => l.tasks.length > 0);
   };
 
@@ -973,10 +1021,22 @@ export function createApp(options: AppOptions): Hono<Env> {
         .slice(0, 20)
         .map((f) => {
           const { t, l } = known.get(f.id)!;
-          return { id: f.id, reason: f.reason, title: t.title, dueDate: t.dueDate, projectId: l.id, project: l.name };
+          return { ...pick(t, l), reason: f.reason, wasPriority: t.priority !== null };
         }),
+      // Their current priorities, so the review can show any Claude left out.
+      earlier: lists
+        .flatMap((l) => l.tasks.filter((t) => t.priority !== null).map((t) => pick(t, l)))
+        .sort((a, b) => a.priority! - b.priority!),
     };
   };
+  const pick = (t: Task, l: ReturnType<typeof openLists>[number]) => ({
+    id: t.id,
+    title: t.title,
+    dueDate: t.dueDate,
+    projectId: l.id,
+    project: l.name,
+    priority: t.priority,
+  });
 
   /** What matters most over the next week or so, from what they need to achieve. Changes nothing. */
   app.post('/api/ai/prioritise', async (c) => {
@@ -989,12 +1049,15 @@ export function createApp(options: AppOptions): Hono<Env> {
       goal: input.goal ?? '',
       lists: lists.map((l) => ({
         name: l.name,
+        targetDate: l.targetDate,
         tasks: l.tasks.map((t) => ({
           id: t.id,
           title: t.title,
           notes: t.notes,
           dueDate: t.dueDate,
           steps: openSubtasks(t.id).filter((s) => s.status === 'open').length,
+          priority: t.priority !== null,
+          waitingOn: t.waitingOn,
         })),
       })),
     };
@@ -1005,46 +1068,15 @@ export function createApp(options: AppOptions): Hono<Env> {
     return c.json(checked);
   });
 
-  /**
-   * Puts the chosen tasks at the top of their lists, most important first (the
-   * rest keep their order), and optionally moves projects with chosen tasks up,
-   * in one change.
-   */
+  /** Makes the chosen tasks the priorities, most important first. Lists keep their order. One change. */
   app.post('/api/ai/prioritise/apply', async (c) => {
     const input = await body(c, PrioritiseApply);
-    const lists = openLists();
-    const listOf = new Map(lists.flatMap((l) => l.tasks.map((t) => [t.id, l] as const)));
-    if (new Set(input.focus).size !== input.focus.length || input.focus.some((id) => !listOf.has(id))) {
+    const open = new Set(openLists().flatMap((l) => l.tasks.map((t) => t.id)));
+    if (new Set(input.focus).size !== input.focus.length || input.focus.some((id) => !open.has(id))) {
       throw new LaterbaseError(400, "That includes a task that isn't open, or one twice");
     }
-    const rank = new Map(input.focus.map((id, i) => [id, i]));
     const who = actor(c);
-    change(c, () =>
-      service.batch(who, () => {
-        for (const l of lists) {
-          if (!l.tasks.some((t) => rank.has(t.id))) continue;
-          // Deferred tasks keep their place among the rest.
-          const all = service
-            .listTasks({ projectId: l.id ?? 'inbox', statuses: ['open', 'deferred'], limit: 10_000 })
-            .filter((t) => t.parentId === null);
-          const picked = all.filter((t) => rank.has(t.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
-          const ordered = [...picked, ...all.filter((t) => !rank.has(t.id))];
-          const base = Math.min(...all.map((t) => t.sortOrder));
-          ordered.forEach((t, i) => {
-            if (t.sortOrder !== base + i) service.updateTask(t.id, { sortOrder: base + i }, who);
-          });
-        }
-        if (input.reorderProjects) {
-          const best = (projectId: number) =>
-            Math.min(1e9, ...input.focus.filter((id) => listOf.get(id)!.id === projectId).map((id) => rank.get(id)!));
-          const active = service.listProjects({ statuses: ['active'] });
-          const ordered = active.map((p, i) => ({ p, i })).sort((a, b) => best(a.p.id) - best(b.p.id) || a.i - b.i);
-          ordered.forEach(({ p }, i) => {
-            if (p.sortOrder !== i + 1) service.updateProject(p.id, { sortOrder: i + 1 }, who);
-          });
-        }
-      }),
-    );
+    change(c, () => service.batch(who, () => service.setPriorities(input.focus, who)));
     return c.json({ ok: true });
   });
 
@@ -1242,6 +1274,59 @@ export function createApp(options: AppOptions): Hono<Env> {
   });
 
   // ---- Backup: a copy of the whole database ----
+  // ---- The morning reminder (web app only) ----
+
+  const PushSubscriptionBody = z.strictObject({
+    subscription: z.object({
+      endpoint: z.url().max(2000),
+      keys: z.object({ p256dh: z.string().min(1).max(500), auth: z.string().min(1).max(500) }),
+    }),
+    timeZone: z.string().max(100).optional(),
+  });
+  const reminders = () => {
+    if (!options.reminders) throw new LaterbaseError(404, 'Reminders are turned off on this server');
+    return options.reminders;
+  };
+  const reminderState = () => {
+    const r = reminders();
+    return { publicKey: r.publicKey, time: r.time, devices: r.devices, timeZone: settings.timeZone ?? null };
+  };
+
+  app.get('/api/reminders', (c) => {
+    sessionOnly(c);
+    return c.json(reminderState());
+  });
+
+  app.post('/api/reminders/subscribe', async (c) => {
+    sessionOnly(c);
+    const input = await body(c, PushSubscriptionBody);
+    reminders().subscribe(input.subscription, input.timeZone);
+    return c.json(reminderState());
+  });
+
+  app.post('/api/reminders/unsubscribe', async (c) => {
+    sessionOnly(c);
+    const input = await body(c, z.strictObject({ endpoint: z.string().max(2000) }));
+    reminders().unsubscribe(input.endpoint);
+    return c.json(reminderState());
+  });
+
+  app.patch('/api/reminders', async (c) => {
+    sessionOnly(c);
+    const input = await body(c, z.strictObject({ time: z.string().nullable() }));
+    reminders().setTime(input.time);
+    return c.json(reminderState());
+  });
+
+  /** Sends this morning's reminder now (or a short note if there's nothing in it), to check it arrives. */
+  app.post('/api/reminders/test', async (c) => {
+    sessionOnly(c);
+    const r = reminders();
+    const notice = r.digest() ?? { title: 'The Laterbase', body: 'Reminders work. Nothing is due today.', url: '/#clarity' };
+    const sent = await r.sendAll(notice);
+    return c.json({ sent, notice });
+  });
+
   app.get('/api/backup', (c) => {
     if (!options.backup) throw new LaterbaseError(404, 'Backups are not available here');
     const bytes = options.backup();

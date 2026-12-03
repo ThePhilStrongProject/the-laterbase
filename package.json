@@ -23,10 +23,12 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "hono": "^4.13.23",
     "htm": "^3.1.1",
+    "web-push": "^3.6.7",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/web-push": "^3.6.4",
     "typescript": "^7.0.2"
   }
 }

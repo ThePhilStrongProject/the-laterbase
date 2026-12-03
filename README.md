@@ -30,10 +30,29 @@ keeps the newest 30.
 ### The web app
 
 - **Quick-add box** at the top. Tasks go to the Inbox; type `#garden` (or tap a
-  project chip) to file one under a project.
+  project chip) to file one under a project. With Claude, say "at the top" and
+  it goes first in its list (there's a tick box on the card to check).
+- **Appearance** (Settings): light, dark, or match the device; per device.
 - **Tap the circle** to complete a task, **tap the title** to edit it (notes,
-  due date, project, sub-tasks, defer, drop).
-- **Inbox items** have a "Move…" menu for filing them quickly.
+  due date, project, sub-tasks, who it's waiting on, repeats, snooze, drop).
+  Links in notes show underneath, ready to open.
+- **Snooze** a task until a day (or "someday"): it leaves your lists and comes
+  back by itself on the day, with who it was waiting on still shown.
+- **Repeats**: completing a repeating task adds the next one (every day, week,
+  2 weeks, month, 3 months or year), with its steps, as one undoable change.
+- **Event or target date** on a project (its sheet, under ⋯): shown with a
+  countdown, and Claude's Plan works back from it.
+- **Search** (the magnifier) finds tasks by title, notes or who they're
+  waiting on, done ones too.
+- **Morning reminder** (Settings): one notification a day on the devices you
+  choose, with what's due, overdue, back from snooze, and your priorities.
+  On an iPhone, add the app to the Home Screen first.
+- **Inbox items** have a "File…" menu for filing them quickly.
+- **Prioritise this** (in a task's sheet) puts it in the Priorities at the top
+  of Clarity without moving it in its list. **Prioritise** has Claude
+  suggest the whole set, in order, keeping what you've already marked.
+- **Plan** (a project's or task's sheet): give a goal and Claude
+  plans what's missing; leave it blank and it tidies what's there.
 - **Every change can be undone**: from the pop-up straight after, or from the
   History tab, which also shows who made each change (you, a script, Claude).
 - **Settings** tab: connect Claude and disconnect apps, import another list,
@@ -95,9 +114,9 @@ header naming it for undo.
 | GET | `/api/board` | Projects with their tasks and sub-tasks, plus the Inbox (`?status=open,deferred`, `?includeArchived=true`) |
 | POST | `/api/quick-add` | `{"text": "Buy light bulbs #garden"}`: a `#tag` files it under a project (a unique 3+ letter prefix works) |
 | GET/POST | `/api/tasks` | List (`?projectId=3\|inbox&status=open,done&q=board`) or create |
-| GET/PATCH | `/api/tasks/:id` | Read or change title, notes, status, dueDate, projectId, parentId, sortOrder |
+| GET/PATCH | `/api/tasks/:id` | Read or change title, notes, status, dueDate, projectId, parentId, sortOrder, prioritised (true/false), deferUntil (snooze date), waitingOn, repeat |
 | GET/POST | `/api/projects` | List or create |
-| GET/PATCH | `/api/projects/:id` | Read or change name, status, sortOrder |
+| GET/PATCH | `/api/projects/:id` | Read or change name, status, sortOrder, targetDate |
 | POST | `/api/tasks/order` | Put a list in order: `{ ids, projectId, parentId? }`; tasks from other lists move in |
 | POST | `/api/projects/order` | Put projects in order: `{ ids }` |
 | GET | `/api/events` | The change log, newest first |

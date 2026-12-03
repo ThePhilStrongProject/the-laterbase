@@ -9,7 +9,9 @@ function sha256(value: string): string {
 
 /** Settings rows that hold secrets, left out of downloaded backups. */
 export const ANTHROPIC_KEY_SETTING = 'anthropic_api_key';
-export const SECRET_SETTINGS = [ANTHROPIC_KEY_SETTING];
+/** The server's web-push (VAPID) key pair, for morning reminders. */
+export const VAPID_SETTING = 'vapid_keys';
+export const SECRET_SETTINGS = [ANTHROPIC_KEY_SETTING, VAPID_SETTING];
 
 export type ApiToken = { id: number; name: string; createdAt: string; lastUsedAt: string | null };
 
@@ -95,6 +97,22 @@ export class SettingsStore {
       this.#db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(now.toISOString(), row.id);
     }
     return true;
+  }
+
+  /** A plain setting by key (for small stores like the reminders), or null. */
+  value(key: string): string | null {
+    return this.#get(key);
+  }
+
+  /** Sets a plain setting; null removes it. */
+  setValue(key: string, value: string | null): void {
+    if (value === null) this.#db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    else this.#set(key, value);
+  }
+
+  /** Whose calendar "today" is on: the time zone the browser reported when reminders were turned on. */
+  get timeZone(): string | undefined {
+    return this.#get('time_zone') ?? undefined;
   }
 
   #get(key: string): string | null {

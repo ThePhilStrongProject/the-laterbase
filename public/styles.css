@@ -36,37 +36,37 @@
 
 :root {
   color-scheme: light dark;
-  --bg: #efebe3;
-  --dot: rgb(25 23 20 / 0.09);
-  --surface: #fbf9f5;
-  --surface-2: #f1ece3;
-  --field: #ffffff;
-  --ink: #191714;
-  --ink-2: #4d4942;
-  --muted: #6a655c;
-  --line: #e4ded3;
-  --line-strong: #d6cfc2;
-  --card-border: rgb(25 23 20 / 0.05);
-  --accent: #ff5a1f;
-  --on-accent: #191714;
-  --accent-soft: #ffe2d4;
+  --bg: light-dark(#efebe3, #12110f);
+  --dot: light-dark(rgb(25 23 20 / 0.09), rgb(243 239 231 / 0.06));
+  --surface: light-dark(#fbf9f5, #1c1a17);
+  --surface-2: light-dark(#f1ece3, #26231f);
+  --field: light-dark(#ffffff, #161412);
+  --ink: light-dark(#191714, #f3efe7);
+  --ink-2: light-dark(#4d4942, #cfc8bc);
+  --muted: light-dark(#6a655c, #a39c90);
+  --line: light-dark(#e4ded3, #322e28);
+  --line-strong: light-dark(#d6cfc2, #3d3831);
+  --card-border: light-dark(rgb(25 23 20 / 0.05), #2a2723);
+  --accent: light-dark(#ff5a1f, #ff6b2c);
+  --on-accent: light-dark(#191714, #16120e);
+  --accent-soft: light-dark(#ffe2d4, #3b2014);
   /* Orange for small text: the bright accent is too light to read on paper. */
-  --accent-ink: #b83c0e;
-  --selected: #fff1e8;
-  --violet: #6b4cf5;
-  --on-violet: #ffffff;
-  --violet-soft: #e9e4ff;
-  --danger: #c0291d;
-  --danger-fill: #d92d20;
-  --on-danger: #ffffff;
-  --today-bg: #fff1c2;
-  --today-ink: #7a4a00;
-  --ok: #12805c;
-  --ok-soft: #dff3ea;
-  --ok-ink: #0e6b4c;
-  --bar: #191714;
-  --on-bar: #f6f2ea;
-  --on-bar-muted: rgb(246 242 234 / 0.6);
+  --accent-ink: light-dark(#b83c0e, #ff8a57);
+  --selected: light-dark(#fff1e8, #2a1c14);
+  --violet: light-dark(#6b4cf5, #a996ff);
+  --on-violet: light-dark(#ffffff, #16120e);
+  --violet-soft: light-dark(#e9e4ff, #2a2347);
+  --danger: light-dark(#c0291d, #ff6b5f);
+  --danger-fill: light-dark(#d92d20, #ff6b5f);
+  --on-danger: light-dark(#ffffff, #1c0b09);
+  --today-bg: light-dark(#fff1c2, #3d2e05);
+  --today-ink: light-dark(#7a4a00, #fdb022);
+  --ok: light-dark(#12805c, #4ade80);
+  --ok-soft: light-dark(#dff3ea, #12301f);
+  --ok-ink: light-dark(#0e6b4c, #6ee7a0);
+  --bar: light-dark(#191714, #f3efe7);
+  --on-bar: light-dark(#f6f2ea, #16140f);
+  --on-bar-muted: light-dark(rgb(246 242 234 / 0.6), rgb(22 20 15 / 0.55));
   --shadow: 0 1px 0 rgb(25 23 20 / 0.04), 0 12px 28px -18px rgb(25 23 20 / 0.35);
   --shadow-lift: 0 16px 34px -18px rgb(0 0 0 / 0.6);
 
@@ -82,38 +82,20 @@
   line-height: 1.4;
 }
 
+/* Light or dark: the device's choice, unless Settings → Appearance picks one (data-theme on <html>).
+   Colours use light-dark(); shadows aren't colours, so they switch here. */
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --shadow: 0 1px 0 rgb(0 0 0 / 0.3), 0 14px 32px -18px rgb(0 0 0 / 0.85);
+  --shadow-lift: 0 16px 34px -18px rgb(0 0 0 / 0.9);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #12110f;
-    --dot: rgb(243 239 231 / 0.06);
-    --surface: #1c1a17;
-    --surface-2: #26231f;
-    --field: #161412;
-    --ink: #f3efe7;
-    --ink-2: #cfc8bc;
-    --muted: #a39c90;
-    --line: #322e28;
-    --line-strong: #3d3831;
-    --card-border: #2a2723;
-    --accent: #ff6b2c;
-    --on-accent: #16120e;
-    --accent-soft: #3b2014;
-    --accent-ink: #ff8a57;
-    --selected: #2a1c14;
-    --violet: #a996ff;
-    --on-violet: #16120e;
-    --violet-soft: #2a2347;
-    --danger: #ff6b5f;
-    --danger-fill: #ff6b5f;
-    --on-danger: #1c0b09;
-    --today-bg: #3d2e05;
-    --today-ink: #fdb022;
-    --ok: #4ade80;
-    --ok-soft: #12301f;
-    --ok-ink: #6ee7a0;
-    --bar: #f3efe7;
-    --on-bar: #16140f;
-    --on-bar-muted: rgb(22 20 15 / 0.55);
+  :root:not([data-theme='light']) {
     --shadow: 0 1px 0 rgb(0 0 0 / 0.3), 0 14px 32px -18px rgb(0 0 0 / 0.85);
     --shadow-lift: 0 16px 34px -18px rgb(0 0 0 / 0.9);
   }
@@ -692,6 +674,13 @@ button.new-task-side {
   text-align: center;
 }
 
+/* History, Settings and the footer, pushed to the bottom of the sidebar. */
+.side-bottom {
+  display: grid;
+  gap: 16px;
+  margin-top: auto;
+}
+
 .side-foot {
   display: grid;
   justify-items: start;
@@ -700,7 +689,11 @@ button.new-task-side {
   border-top: 1px solid var(--line);
 }
 
-.side-foot .toggle {
+.side-toggle {
+  padding-left: 6px;
+}
+
+.side-toggle .toggle {
   margin: 0;
 }
 
@@ -1756,32 +1749,29 @@ button.undo {
 
 /* ---- Settings ---- */
 
-.jump {
+/* Section headings: a small mono label with a rule. */
+.settings-group {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 18px 0 20px;
-}
-
-.jump a {
-  display: inline-flex;
   align-items: center;
-  min-height: 40px;
-  padding: 0 14px;
-  border: 1.5px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--ink-2);
+  gap: 12px;
+  margin: 26px 6px 10px;
   font-family: var(--mono);
-  font-size: 0.75rem;
+  font-size: 0.68rem;
   font-weight: 600;
-  text-decoration: none;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
-.jump a.claude {
-  border-color: var(--violet);
-  background: var(--violet);
-  color: var(--on-violet);
+.settings-group::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.settings > h2 + .settings-group {
+  margin-top: 14px;
 }
 
 .card {
@@ -2671,13 +2661,7 @@ button.ai-button {
   gap: 8px;
   border-color: var(--violet-soft);
   background: var(--violet-soft);
-  color: var(--violet);
-}
-
-@media (prefers-color-scheme: dark) {
-  button.ai-button {
-    color: var(--ink);
-  }
+  color: light-dark(var(--violet), var(--ink));
 }
 
 .ai-banner {
@@ -2855,7 +2839,7 @@ textarea.tidy-title {
 
 .badge.changed {
   background: var(--violet-soft);
-  color: var(--violet);
+  color: light-dark(var(--violet), var(--ink));
 }
 
 .badge.moved {
@@ -2863,11 +2847,6 @@ textarea.tidy-title {
   color: var(--accent-ink);
 }
 
-@media (prefers-color-scheme: dark) {
-  .badge.changed {
-    color: var(--ink);
-  }
-}
 
 .was {
   margin: 0;
@@ -3427,7 +3406,7 @@ select.sort-to {
     display: flex;
     flex-direction: column;
     gap: 24px;
-    max-height: 100dvh;
+    height: 100dvh;
     overflow-y: auto;
     padding: 28px 0 24px;
   }
@@ -3540,5 +3519,457 @@ select.sort-to {
   * {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+/* ---- Priorities: marked by hand, first in Clarity, unmoved in Tasks ---- */
+
+.badge.priority {
+  gap: 4px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.badge.priority .i {
+  fill: currentColor;
+}
+
+.task.priority > .task-row .title-text {
+  font-weight: 600;
+}
+
+.task-row .title .list-from {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.priority-card {
+  margin: 0 0 18px;
+  overflow: hidden;
+  border: 2px solid var(--accent);
+  border-radius: 22px;
+  background: linear-gradient(var(--accent-soft), var(--surface) 72px);
+  box-shadow: var(--shadow);
+}
+
+.priority-card .clarity-head {
+  padding: 12px 14px 8px;
+}
+
+.priority-card h3 {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--accent-ink);
+  font-size: 1.3rem;
+}
+
+.priority-card h3 .i {
+  fill: currentColor;
+}
+
+.priority-card ul.tasks {
+  border: none;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+/* In the priorities card every row is one, so the badge would only repeat the heading. */
+.priority-card .badge.priority {
+  display: none;
+}
+
+.priority-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px 16px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 18px;
+  background: none;
+  color: var(--accent-ink);
+  font-weight: 700;
+  text-align: left;
+}
+
+.priority-toggle span {
+  display: grid;
+  gap: 2px;
+}
+
+.priority-toggle small {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.priority-toggle.on {
+  border-style: solid;
+  background: var(--accent);
+  color: #fff;
+}
+
+.priority-toggle.on small {
+  color: rgb(255 255 255 / 0.85);
+}
+
+.priority-toggle.on .i {
+  fill: currentColor;
+}
+
+/* Prioritise the week: earlier priorities Claude left out, each with Keep. */
+.leaving ul {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.leaving li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 8px 8px 12px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 16px;
+}
+
+.leaving li > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.leaving button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent-ink);
+}
+
+.priority-meta .badge.priority {
+  height: 18px;
+}
+
+/* ---- Snooze, waiting, repeats and target dates ---- */
+
+.badge {
+  gap: 4px;
+}
+
+.badge .i {
+  flex: none;
+}
+
+.badge.snoozed {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.badge.waiting {
+  border: 1px dashed var(--line-strong);
+  background: none;
+  color: var(--ink-2);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.badge.target {
+  flex: none;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.badge.target.today {
+  background: var(--today-bg);
+  color: var(--today-ink);
+}
+
+.badge.target.overdue {
+  background: var(--danger-fill);
+  color: var(--on-danger);
+}
+
+/* A project's countdown sits under its name, so long names keep their room on a phone. */
+.section-sub {
+  margin: -6px 0 10px 34px;
+}
+
+.clarity-sub {
+  margin: -4px 0 8px 14px;
+}
+
+.status-actions button .i {
+  flex: none;
+}
+
+.snooze .chips .chip {
+  display: inline-grid;
+  gap: 1px;
+  justify-items: start;
+  padding: 6px 14px;
+  text-align: left;
+}
+
+.snooze .chip small {
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  opacity: 0.75;
+}
+
+.snooze label {
+  display: grid;
+  gap: 6px;
+}
+
+.snooze .chips {
+  margin: 0;
+}
+
+/* Links found in a task's notes, to open them. */
+.note-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.note-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--accent-ink);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-links a:hover {
+  background: var(--accent-soft);
+}
+
+.tidy-due {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.tidy-due input {
+  min-height: 34px;
+  padding: 0 8px;
+}
+
+/* ---- Search ---- */
+
+.search-box {
+  position: sticky;
+  top: calc(72px + env(safe-area-inset-top));
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--bar);
+  color: var(--on-bar-muted);
+  box-shadow: var(--shadow);
+}
+
+.search-box input {
+  flex: 1;
+  min-height: 52px;
+  border: none;
+  background: none;
+  color: var(--on-bar);
+  font-size: 1rem;
+  outline: none;
+}
+
+.search-box input::placeholder {
+  color: var(--on-bar-muted);
+}
+
+.search-box:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (min-width: 1100px) {
+  .search-box {
+    top: 16px;
+  }
+}
+
+/* ---- Reminders ---- */
+
+.inline-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-field input[type='time'] {
+  width: auto;
+}
+
+/* ---- Appearance ---- */
+
+.segmented {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.segmented button {
+  min-height: 40px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.segmented button.on {
+  background: var(--bar);
+  color: var(--on-bar);
+}
+
+/* Shown only without the sidebar, which has its own copy. */
+@media (min-width: 1100px) {
+  .narrow-only {
+    display: none !important;
+  }
+}
+
+
+/* ---- Settings: notes, folded cards, one-line cards ---- */
+
+.card-note {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card.fold {
+  display: block;
+  padding: 0;
+}
+
+.card.fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--tap);
+  padding: 12px 16px 12px 12px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.card.fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fold-title {
+  color: var(--ink);
+  font-family: var(--display);
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.card.fold .caret {
+  flex: none;
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 0.15s;
+}
+
+.card.fold[open] .caret {
+  transform: none;
+}
+
+.card.fold > summary .card-note + .caret {
+  margin-left: 0;
+}
+
+.card.fold > summary .fold-title + .caret {
+  margin-left: auto;
+}
+
+.fold-body {
+  display: grid;
+  gap: 12px;
+  padding: 0 18px 18px;
+}
+
+.row-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.row-card > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.row-card h3 {
+  font-size: 1.1rem;
+}
+
+.row-card .hint {
+  margin: 2px 0 0;
+}
+
+.row-card .button {
+  flex: none;
+}
+
+/* On a phone the titles say enough; the summaries would squeeze them. */
+@media (max-width: 520px) {
+  .card.fold .card-note {
+    visibility: hidden;
+    flex: 1;
+  }
+
+  .row-card .hint {
+    display: none;
   }
 }

@@ -1,13 +1,17 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
-import { LaterbaseError, TASK_STATUSES, type Project, type Task, type TaskPatch } from './model.ts';
+import { LaterbaseError, REPEATS, TASK_STATUSES, type Project, type Task, type TaskPatch } from './model.ts';
 import type { TaskService } from './service.ts';
 
 const INSTRUCTIONS = `The Laterbase is the user's to-do list: projects, tasks with one level of sub-tasks, and an Inbox for tasks not yet filed under a project.
 
 - Refer to tasks by their #id. Refer to projects by name ("Inbox" means no project).
-- Task statuses: open, done, deferred (parked for later), dropped (decided against).
+- Task statuses: open, done, deferred (snoozed: parked until a date, when it reopens by itself, or until the user brings it back), dropped (decided against).
+- A task can be waiting on someone or something (waiting_on), repeat (completing it adds the next one), and be a priority (shown first in the user's Clarity view; it doesn't change list order).
+- A project can have a target date: an event or deadline it works towards. Plan back from it.
+- Lists are in the user's order. New tasks go at the end unless the user asks for the top (position "top").
+- When something is blocked on a delivery or another person, snooze it until it's worth checking and set waiting_on, rather than leaving it open.
 - Every change you make is logged as made by "mcp" and can be undone; tools that change things return a change id for undo_change.
 - Keep the user in charge: ask before dropping tasks or moving lots of them. Marking things done that the user says are done is fine.
 - When a task is vague (e.g. "Sort it out..."), suggest concrete next steps as sub-tasks and add them once the user agrees.
@@ -31,6 +35,10 @@ function guard<A>(fn: (args: A) => ReturnType<typeof ok>) {
 function line(t: Task, extra = ''): string {
   const bits = [`#${t.id} ${t.title}`];
   if (t.status !== 'open') bits.push(`[${t.status}]`);
+  if (t.priority !== null) bits.push(`[priority ${t.priority}]`);
+  if (t.status === 'deferred' && t.deferUntil) bits.push(`(snoozed until ${t.deferUntil})`);
+  if (t.waitingOn) bits.push(`(waiting on ${t.waitingOn})`);
+  if (t.repeat) bits.push(`(repeats ${t.repeat})`);
   if (t.dueDate) bits.push(`(due ${t.dueDate})`);
   if (t.notes) bits.push('(has notes)');
   return bits.join(' ') + extra;
@@ -83,7 +91,7 @@ export function createMcpServer(service: TaskService): McpServer {
       out.push('Inbox');
       tasks(board.inbox);
       for (const p of board.projects) {
-        out.push('', `${p.name}${p.status === 'active' ? '' : ` [${p.status} project]`}`);
+        out.push('', `${p.name}${p.status === 'active' ? '' : ` [${p.status} project]`}${p.targetDate ? ` (target date ${p.targetDate})` : ''}`);
         tasks(p.tasks);
       }
       return ok(out.join('\n'));
@@ -150,7 +158,9 @@ export function createMcpServer(service: TaskService): McpServer {
     guard(() => {
       const open = service.listTasks({ statuses: ['open'], limit: 10_000 });
       const count = (id: number | null) => open.filter((t) => t.projectId === id).length;
-      const rows = service.listProjects().map((p) => `${p.name} — ${p.status}, ${count(p.id)} open`);
+      const rows = service
+        .listProjects()
+        .map((p) => `${p.name} — ${p.status}, ${count(p.id)} open${p.targetDate ? `, target date ${p.targetDate}` : ''}`);
       return ok([`Inbox — ${count(null)} open`, ...rows].join('\n'));
     }),
   );
@@ -221,6 +231,9 @@ export function createMcpServer(service: TaskService): McpServer {
               parent_task_id: z.number().int().positive().optional().describe('Makes it a sub-task of this task'),
               notes: z.string().max(10_000).optional(),
               due_date: z.iso.date().optional().describe('YYYY-MM-DD'),
+              repeat: z.enum(REPEATS).optional().describe('Top-level tasks only: completing it adds the next one'),
+              waiting_on: z.string().max(200).optional(),
+              position: z.enum(['top', 'bottom']).optional().describe('Where in its list: "top" when the user asks for it first; default the end'),
             }),
           )
           .min(1)
@@ -239,6 +252,9 @@ export function createMcpServer(service: TaskService): McpServer {
               parentId: t.parent_task_id,
               notes: t.notes,
               dueDate: t.due_date,
+              repeat: t.repeat,
+              waitingOn: t.waiting_on,
+              position: t.position,
             },
             'mcp',
           );
@@ -253,7 +269,7 @@ export function createMcpServer(service: TaskService): McpServer {
     {
       title: 'Change a task',
       description:
-        'Rename, add notes, set or clear a due date, change status, move to a project or under another task. Only the fields given change.',
+        'Rename, add notes, set or clear a due date, change status, snooze until a date, set who it waits on, make it repeat, mark or unmark as a priority, move to a project or under another task, or to the top or end of its list. Only the fields given change.',
       inputSchema: {
         task_id: z.number().int().positive(),
         title: z.string().min(1).max(500).optional(),
@@ -262,11 +278,27 @@ export function createMcpServer(service: TaskService): McpServer {
         status: z.enum(TASK_STATUSES).optional(),
         project: z.string().optional().describe('Move to this project, or "Inbox"'),
         parent_task_id: z.number().int().positive().nullable().optional().describe('Make it a sub-task of this task, or null to make it top-level'),
+        prioritised: z.boolean().optional().describe('true to mark it as a priority (shown first in Clarity; its place in its list stays the same), false to unmark'),
+        snooze_until: z.iso.date().nullable().optional().describe('Snooze (defer) it until this day, when it reopens by itself; null with status "deferred" snoozes it with no date'),
+        waiting_on: z.string().max(200).optional().describe('Who or what it waits on; "" to clear'),
+        repeat: z.enum(REPEATS).nullable().optional().describe('How often it repeats; null to stop'),
+        position: z.enum(['top', 'bottom']).optional().describe('Move it to the top or the end of its list (the new one if it moves)'),
       },
       annotations: write,
     },
-    guard(({ task_id, title, notes, due_date, status, project, parent_task_id }) => {
-      const patch: TaskPatch = { title, notes, dueDate: due_date, status, parentId: parent_task_id };
+    guard(({ task_id, title, notes, due_date, status, project, parent_task_id, prioritised, snooze_until, waiting_on, repeat, position }) => {
+      const patch: TaskPatch = {
+        title,
+        notes,
+        dueDate: due_date,
+        status,
+        parentId: parent_task_id,
+        prioritised,
+        deferUntil: snooze_until,
+        waitingOn: waiting_on,
+        repeat,
+        position,
+      };
       if (project !== undefined) patch.projectId = resolveProject(project)?.id ?? null;
       const before = service.lastBatchId;
       const t = service.updateTask(task_id, patch, 'mcp');
@@ -308,11 +340,15 @@ export function createMcpServer(service: TaskService): McpServer {
     {
       title: 'Create a project',
       description: 'Only when the user asks for a new project.',
-      inputSchema: { name: z.string().min(1).max(100), deferred: z.boolean().optional() },
+      inputSchema: {
+        name: z.string().min(1).max(100),
+        deferred: z.boolean().optional(),
+        target_date: z.iso.date().optional().describe('An event or deadline the project works towards'),
+      },
       annotations: write,
     },
-    guard(({ name, deferred }) => {
-      const p = service.createProject({ name, status: deferred ? 'deferred' : 'active' }, 'mcp');
+    guard(({ name, deferred, target_date }) => {
+      const p = service.createProject({ name, status: deferred ? 'deferred' : 'active', targetDate: target_date }, 'mcp');
       return ok(`Created project ${p.name}.${changeNote()}`);
     }),
   );
@@ -321,18 +357,19 @@ export function createMcpServer(service: TaskService): McpServer {
     'update_project',
     {
       title: 'Change a project',
-      description: 'Rename a project, or set it active, deferred (parked) or archived (finished/hidden).',
+      description: 'Rename a project, set its target date, or set it active, deferred (parked) or archived (finished/hidden).',
       inputSchema: {
         project: z.string().describe('Current project name'),
         name: z.string().min(1).max(100).optional(),
         status: z.enum(['active', 'deferred', 'archived']).optional(),
+        target_date: z.iso.date().nullable().optional().describe('An event or deadline; null to clear'),
       },
       annotations: write,
     },
-    guard(({ project, name, status }) => {
+    guard(({ project, name, status, target_date }) => {
       const p = resolveProject(project);
       if (!p) return fail('The Inbox is not a project and cannot be changed.');
-      const updated = service.updateProject(p.id, { name, status }, 'mcp');
+      const updated = service.updateProject(p.id, { name, status, targetDate: target_date }, 'mcp');
       return ok(`${updated.name} is now ${updated.status}.${changeNote()}`);
     }),
   );

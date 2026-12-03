@@ -1,9 +1,10 @@
 // Keeps the app shell available so the app opens even with a bad signal.
 // Pages and files: network first, cached copy if offline. The API is never cached.
-const CACHE = 'laterbase-shell-v4';
+const CACHE = 'laterbase-shell-v6';
 const SHELL = [
   '/',
   '/app.js',
+  '/theme.js',
   '/styles.css',
   '/vendor/preact-htm.js',
   '/manifest.webmanifest',
@@ -44,5 +45,34 @@ self.addEventListener('fetch', (event) => {
       .catch(() =>
         caches.match(event.request).then((cached) => cached ?? caches.match('/')),
       ),
+  );
+});
+
+// The morning reminder: show it, and open (or focus) the app on Clarity when tapped.
+self.addEventListener('push', (event) => {
+  let notice = { title: 'The Laterbase', body: '', url: '/#clarity' };
+  try {
+    notice = { ...notice, ...event.data.json() };
+  } catch {}
+  event.waitUntil(
+    self.registration.showNotification(notice.title, {
+      body: notice.body,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: 'laterbase-morning',
+      data: { url: notice.url },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = new URL(event.notification.data?.url ?? '/', self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+      const open = windows.find((w) => new URL(w.url).origin === self.location.origin);
+      if (open) return open.navigate(url).then((w) => (w ?? open).focus());
+      return self.clients.openWindow(url);
+    }),
   );
 });

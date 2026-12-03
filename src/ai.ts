@@ -23,6 +23,8 @@ export type SuggestedTask = {
   dueDate: string | null;
   notes: string | null;
   subtasks: string[];
+  /** They asked for it at the top of its list. */
+  atTop: boolean;
 };
 
 /** Reads what was typed in the add-task bar into one or more tasks for the person to check. */
@@ -47,6 +49,10 @@ export type ScopeTask = {
   title: string;
   notes: string;
   dueDate: string | null;
+  /** Who or what it's waiting on, if anyone. */
+  waitingOn?: string;
+  /** Snoozed until this day, if it is. */
+  deferUntil?: string | null;
   subtasks: { id: number; title: string; notes: string }[];
 };
 
@@ -57,6 +63,8 @@ export type Scope = {
   name: string;
   /** For a task: the project it's in, if any. */
   project: string | null;
+  /** The project's event or deadline, if it has one: plan towards it. */
+  targetDate?: string | null;
   /** For a project: its open tasks. For a task: just that task, with its sub-tasks. */
   tasks: ScopeTask[];
   /** What the person said they want (Plan only; may be empty). */
@@ -73,7 +81,14 @@ export type Scope = {
  */
 export type Proposal = {
   summary: string;
-  tasks: { id: number | null; title: string; notes: string | null; subtasks: { id: number | null; title: string }[] }[];
+  /** dueDate: YYYY-MM-DD, or null (for an existing task: leave its due date as it is). */
+  tasks: {
+    id: number | null;
+    title: string;
+    notes: string | null;
+    dueDate?: string | null;
+    subtasks: { id: number | null; title: string }[];
+  }[];
   removals: { id: number; as: 'dropped' | 'done'; mergedInto: number | null; reason: string }[];
 };
 
@@ -128,7 +143,18 @@ export type PriorityScope = {
   goal: string;
   lists: {
     name: string | null;
-    tasks: { id: number; title: string; notes: string; dueDate: string | null; steps: number }[];
+    /** The project's event or deadline, if any. */
+    targetDate?: string | null;
+    /** priority: they marked it a priority themselves (or kept it from last time). */
+    tasks: {
+      id: number;
+      title: string;
+      notes: string;
+      dueDate: string | null;
+      steps: number;
+      priority?: boolean;
+      waitingOn?: string;
+    }[];
   }[];
 };
 /** The tasks that matter most over the next week, most important first, each with a short reason. */
@@ -255,6 +281,7 @@ const Suggestion = z.object({
       dueDate: z.string().nullable().describe('YYYY-MM-DD, or null'),
       notes: z.string().nullable(),
       subtasks: z.array(z.string()),
+      atTop: z.boolean().describe('True only if they asked for it at the top of the list'),
     }),
   ),
 });
@@ -266,7 +293,8 @@ const QUICK_ADD_SYSTEM = `Someone has typed into the quick-add box of their to-d
 - Project: one of the project names you're given, only if they name it (a #tag names a project; ignore case and punctuation) or it's plainly where the task belongs. Otherwise null, which puts it in their Inbox. Never make up a project.
 - Due date: only if they give a day or deadline. Work it out from today's date; "by Friday" means the coming Friday. Otherwise null.
 - Notes: details that aren't the action itself (a phone number, which one, why). Otherwise null.
-- Sub-tasks: only if they spell out steps of one task. Otherwise empty.`;
+- Sub-tasks: only if they spell out steps of one task. Otherwise empty.
+- atTop: true only if they ask for it to go first ("at the top", "first thing", "top of the list"). Otherwise false, which adds it at the end. Don't put that wording in the title.`;
 
 /** How every tidy-up reads: short, plain and in the person's own terms. */
 const STYLE = `Write for someone glancing at their to-do list on a phone. Be concise and plain.
@@ -288,6 +316,7 @@ const CHANGES = `How to answer:
 - tasks: only what changes or is new. Refer to an existing task by its id; use null for a new one. Anything you don't list stays exactly as it is, so leave out what's fine.
 - An existing task listed with new or moved sub-tasks keeps its other sub-tasks; you don't need to list those.
 - For an existing task, notes null means "leave its notes as they are". Only set notes to improve or add to them.
+- dueDate: only when timing matters: a deadline they gave, or working back from the project's target date (leave room before it). Otherwise null. For an existing task, null leaves its due date as it is.
 - removals: tasks to take off the list, each with a short reason. "dropped" for obsolete tasks or duplicates; "done" only if its notes or sub-tasks show it's finished. A removed task's sub-tasks go with it.
 
 What you may do, only where it clearly helps:
@@ -356,10 +385,12 @@ How to answer:
 
 Plain text in British English: no Markdown or emoji.`;
 
-const PRIORITISE_SYSTEM = `You help someone decide what to work on over roughly the next week, from their to-do lists. They check your answer before anything changes. The tasks you pick go to the top of their lists, in your order.
+const PRIORITISE_SYSTEM = `You help someone decide what to work on over roughly the next week, from their to-do lists. They check your answer before anything changes. The tasks you pick become their priorities, in your order, shown first in their Clarity view. Tasks marked "(a priority)" are ones they picked already; any you leave out stop being priorities, though they'll see that and can keep them.
 
 - focus: the tasks that matter most over the next week, most important first, each with a short reason of a few words, starting with a capital letter ("Due Friday", "The board order waits on it", "You said the demo comes first"). Say dates as days ("due Friday", "overdue since Tuesday"), never as YYYY-MM-DD: the app shows the date itself. Usually 3 to 10 across all their lists; fewer if that's all that matters this week.
-- Go by what they say they need to achieve first, then deadlines (overdue, then due soon), then what other work waits on.
+- Go by what they say they need to achieve first, then deadlines (overdue, then due soon, and projects whose target date is close), then what other work waits on.
+- A task waiting on someone else is only worth picking if chasing it is the point.
+- Keep tasks they've marked as a priority unless they clearly don't belong this week (say, what they need to achieve has moved on), and say why in the summary if you leave one out.
 - Only pick what really belongs in the next week or so. Big pieces of work still count: they'll be started, not finished.
 - Use only tasks from their lists, by id, each once. Never invent tasks.
 - summary: one short sentence on the week, e.g. "The demo board comes first, then the overdue BOM and the supplier call."
@@ -395,6 +426,7 @@ const ProposalShape = z.object({
       id: z.number().int().nullable(),
       title: z.string(),
       notes: z.string().nullable(),
+      dueDate: z.string().nullable().describe('YYYY-MM-DD when timing matters, else null'),
       subtasks: z.array(z.object({ id: z.number().int().nullable(), title: z.string() })),
     }),
   ),
@@ -415,7 +447,7 @@ const oneLine = (s: string) => s.trim().replace(/\s+/g, ' ');
 function describeScope(scope: Scope, today: string): string {
   const task = (t: ScopeTask) =>
     [
-      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}`,
+      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}${t.waitingOn ? ` (waiting on ${t.waitingOn})` : ''}${t.deferUntil ? ` (snoozed until ${t.deferUntil})` : ''}`,
       t.notes.trim() ? `    notes: ${oneLine(t.notes)}` : null,
       ...t.subtasks.map((s) => `    - [${s.id}] ${s.title}${s.notes.trim() ? ` (notes: ${oneLine(s.notes)})` : ''}`),
     ]
@@ -426,6 +458,9 @@ function describeScope(scope: Scope, today: string): string {
     scope.kind === 'project'
       ? `Project: ${scope.name}\n\nOpen tasks:\n${scope.tasks.map(task).join('\n') || '(none yet)'}`
       : `One task${scope.project ? ` in the project "${scope.project}"` : ' in their Inbox'}, with its open sub-tasks:\n${scope.tasks.map(task).join('\n')}`,
+    scope.targetDate
+      ? `The project works towards ${scope.targetDate} (an event or deadline): work back from it, and give tasks due dates before it where timing matters.`
+      : null,
     scope.goal.trim() ? `What they want: ${scope.goal.trim()}` : null,
   ]
     .filter(Boolean)
@@ -458,14 +493,17 @@ function describeLists(scope: PriorityScope, today: string): string {
   const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
   const task = (t: PriorityScope['lists'][number]['tasks'][number]) =>
     [
-      `[${t.id}] ${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}${t.steps ? ` (${t.steps} ${t.steps === 1 ? 'step' : 'steps'})` : ''}`,
+      `[${t.id}] ${t.title}${t.priority ? ' (a priority)' : ''}${t.waitingOn ? ` (waiting on ${t.waitingOn})` : ''}${t.dueDate ? ` (due ${t.dueDate})` : ''}${t.steps ? ` (${t.steps} ${t.steps === 1 ? 'step' : 'steps'})` : ''}`,
       t.notes.trim() ? `    notes: ${oneLine(t.notes).slice(0, 300)}` : null,
     ]
       .filter(Boolean)
       .join('\n');
   return [
     `Today is ${weekday} ${today}.`,
-    ...scope.lists.map((l) => `${l.name ?? 'Inbox (not sorted into a project yet)'}:\n${l.tasks.map(task).join('\n')}`),
+    ...scope.lists.map(
+      (l) =>
+        `${l.name ?? 'Inbox (not sorted into a project yet)'}${l.targetDate ? ` (works towards ${l.targetDate})` : ''}:\n${l.tasks.map(task).join('\n')}`,
+    ),
     scope.goal.trim() ? `What they need to achieve over the next week or so: ${scope.goal.trim()}` : 'They didn’t say what they need to achieve, so go by deadlines and what other work waits on.',
   ].join('\n\n');
 }
@@ -516,6 +554,7 @@ async function propose(client: Anthropic, model: string, system: string, content
         id: t.id,
         title: clean(t.title),
         notes: cleanNotes(t.notes),
+        dueDate: isoDate(t.dueDate),
         subtasks: t.subtasks.map((s) => ({ id: s.id, title: clean(s.title) })).filter((s) => s.title),
       }))
       .filter((t) => t.title),
@@ -695,6 +734,7 @@ export function claudeQuickAddReader(options: { apiKey?: string; model?: string 
         dueDate: isoDate(t.dueDate),
         notes: t.notes?.trim() ? t.notes.trim().slice(0, 10_000) : null,
         subtasks: t.subtasks.map(clean).filter(Boolean),
+        atTop: t.atTop === true,
       }))
       .filter((t) => t.title);
   };

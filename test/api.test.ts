@@ -452,13 +452,14 @@ describe('settings', () => {
     const quick: QuickAddReader = async (text, context) => {
       seen.push({ text, ...context });
       return [
-        { title: 'Book the MOT', project: 'Car', dueDate: '2026-12-04', notes: null, subtasks: [] },
-        { title: 'Fix the tap', project: null, dueDate: null, notes: 'The mixer one', subtasks: ['Buy a washer kit'] },
+        { title: 'Book the MOT', project: 'Car', dueDate: '2026-12-04', notes: null, subtasks: [], atTop: true },
+        { title: 'Fix the tap', project: null, dueDate: null, notes: 'The mixer one', subtasks: ['Buy a washer kit'], atTop: false },
       ];
     };
     const { browser, service } = await setup({ ai: fakeAi(async () => ({ inbox: [], projects: [] }), quick), aiKey: GOOD_KEY });
     await browser('POST', '/api/login', { password: PASSWORD });
     const car = service.createProject({ name: 'Car' }, 'web');
+    service.createTask({ title: 'Wash it', projectId: car.id }, 'web');
     service.createProject({ name: 'Old stuff', status: 'archived' }, 'web');
 
     const read = await browser('POST', '/api/quick-add/read', {
@@ -471,14 +472,20 @@ describe('settings', () => {
       { text: 'mot by friday, and the mixer tap needs a washer kit', today: '2026-12-02', projects: ['Car'] },
     ]);
     assert.equal(read.body.tasks[0].projectId, car.id);
-    assert.equal(service.listTasks({}).length, 0, "Claude's suggestion is only a proposal");
+    assert.deepEqual(read.body.tasks.map((t: any) => t.position), ['top', 'bottom'], 'Claude heard "at the top"');
+    assert.equal(service.listTasks({}).length, 1, "Claude's suggestion is only a proposal");
 
     const tasks = structuredClone(read.body.tasks);
     tasks[1].title = 'Fix the kitchen tap';
     const added = await browser('POST', '/api/quick-add/confirm', { tasks });
     assert.equal(added.status, 201);
     const all = service.listTasks({});
-    assert.deepEqual(all.map((t) => t.title).sort(), ['Book the MOT', 'Buy a washer kit', 'Fix the kitchen tap']);
+    assert.deepEqual(all.map((t) => t.title).sort(), ['Book the MOT', 'Buy a washer kit', 'Fix the kitchen tap', 'Wash it']);
+    assert.deepEqual(
+      service.listTasks({ projectId: car.id }).map((t) => t.title),
+      ['Book the MOT', 'Wash it'],
+      'it goes in at the top of its project',
+    );
     const mot = all.find((t) => t.title === 'Book the MOT')!;
     assert.equal(mot.projectId, car.id);
     assert.equal(mot.dueDate, '2026-12-04');
@@ -487,7 +494,7 @@ describe('settings', () => {
     assert.equal(all.find((t) => t.title === 'Buy a washer kit')!.parentId, tap.id);
 
     await browser('POST', `/api/batches/${added.res.headers.get(BATCH_HEADER)}/undo`);
-    assert.equal(service.listTasks({ statuses: ['open'] }).length, 0, 'one undo takes them all back');
+    assert.equal(service.listTasks({ statuses: ['open'] }).length, 1, 'one undo takes them all back');
 
     tasks[0].title = ' ';
     assert.equal((await browser('POST', '/api/quick-add/confirm', { tasks })).status, 400);
@@ -694,7 +701,18 @@ describe('settings', () => {
       kind: 'project',
       name: 'Meter',
       project: null,
-      tasks: [{ id: ids.board, title: 'Board v0.3', notes: '', dueDate: null, subtasks: [{ id: step.id, title: 'Print the board', notes: '' }] }],
+      targetDate: null,
+      tasks: [
+        {
+          id: ids.board,
+          title: 'Board v0.3',
+          notes: '',
+          dueDate: null,
+          waitingOn: '',
+          deferUntil: null,
+          subtasks: [{ id: step.id, title: 'Print the board', notes: '' }],
+        },
+      ],
       goal: 'Production run',
     });
 
@@ -854,7 +872,7 @@ describe('settings', () => {
     assert.equal((await script('POST', '/api/ai/sort', {})).status, 403, 'web app only');
   });
 
-  it("prioritises the week with Claude: picked tasks go to the top of their lists, and their projects move up", async () => {
+  it('prioritises the week with Claude: the picks become the priorities, and lists keep their order', async () => {
     const ids: Record<string, number> = {};
     const calls: { scope: PriorityScope; note?: string }[] = [];
     const prioritiser: Prioritiser = async (scope, _context, revision) => {
@@ -885,6 +903,7 @@ describe('settings', () => {
     ids.demo = service.createTask({ title: 'Demo board', projectId: meter.id }, 'web').id;
     ids.step = service.createTask({ title: 'Solder it', parentId: ids.demo }, 'web').id;
     service.createTask({ title: 'Someday', projectId: parked.id }, 'web');
+    service.updateTask(ids.mow, { prioritised: true }, 'web');
 
     const read = await browser('POST', '/api/ai/prioritise', { goal: 'Meter demo on Friday', today: '2026-12-02' });
     assert.equal(read.status, 200);
@@ -896,26 +915,28 @@ describe('settings', () => {
       [[ids.demo, 'Demo board', 'Meter', null], [ids.bom, 'Do the BOM', 'Meter', '2026-12-04']],
       'sub-tasks and repeats are left out',
     );
+    assert.equal(calls[0]!.scope.lists[0]!.tasks[0]!.priority, true, 'Claude sees what they marked');
+    assert.deepEqual(read.body.earlier.map((t: any) => [t.title, t.project]), [['Mow', 'Garden']], 'so the review can offer to keep it');
+    assert.equal(read.body.focus[0].wasPriority, false);
     const order = () => service.listTasks({ projectId: meter.id }).filter((t) => t.parentId === null).map((t) => t.title);
     assert.deepEqual(order(), ['Print the case', 'Later', 'Do the BOM', 'Demo board'], 'a suggestion changes nothing');
 
     await browser('POST', '/api/ai/prioritise', { current: { summary: read.body.summary, focus: read.body.focus }, note: 'BOM first' });
     assert.equal(calls[1]!.note, 'BOM first');
 
-    const applied = await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.demo, ids.bom], reorderProjects: true });
+    const applied = await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.demo, ids.bom] });
     assert.equal(applied.status, 200);
-    assert.deepEqual(order(), ['Demo board', 'Do the BOM', 'Print the case', 'Later']);
-    assert.deepEqual(service.listProjects().map((p) => p.name), ['Meter', 'Garden', 'Parked']);
-    assert.equal(service.getTask(ids.step)!.parentId, ids.demo, 'steps stay with their task');
+    assert.deepEqual(order(), ['Print the case', 'Later', 'Do the BOM', 'Demo board'], 'lists keep their order');
+    assert.deepEqual(service.listProjects().map((p) => p.name), ['Garden', 'Meter', 'Parked'], 'and so do projects');
+    const ranks = () => [ids.demo, ids.bom, ids.mow].map((id) => service.getTask(id!)!.priority);
+    assert.deepEqual(ranks(), [1, 2, null], 'the picks become the priorities, in order');
 
     await browser('POST', `/api/batches/${applied.res.headers.get(BATCH_HEADER)}/undo`);
-    assert.deepEqual(order(), ['Print the case', 'Later', 'Do the BOM', 'Demo board'], 'one undo puts it all back');
-    assert.deepEqual(service.listProjects().map((p) => p.name), ['Garden', 'Meter', 'Parked']);
+    assert.deepEqual(ranks(), [null, null, 1], 'one undo puts the old priorities back');
 
-    await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom], reorderProjects: false });
-    assert.deepEqual(service.listProjects().map((p) => p.name), ['Garden', 'Meter', 'Parked'], 'projects can stay put');
-    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.step], reorderProjects: false })).status, 400);
-    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom, ids.bom], reorderProjects: false })).status, 400);
+    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.step] })).status, 400);
+    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom, ids.bom] })).status, 400);
+    assert.equal((await browser('POST', '/api/ai/prioritise/apply', { focus: [ids.bom], reorderProjects: true })).status, 400, 'no reordering any more');
     assert.equal((await script('POST', '/api/ai/prioritise', {})).status, 403, 'web app only');
   });
 

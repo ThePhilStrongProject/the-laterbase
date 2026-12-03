@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export const TASK_STATUSES = ['open', 'done', 'deferred', 'dropped'] as const;
+/** How often a task repeats. Completing it adds the next one, due one interval on. */
+export const REPEATS = ['daily', 'weekly', 'fortnightly', 'monthly', 'quarterly', 'yearly'] as const;
 export const PROJECT_STATUSES = ['active', 'deferred', 'archived'] as const;
 /** Who made a change. Recorded on every event in the change log. */
 export const ACTORS = ['web', 'api', 'mcp', 'ai', 'import', 'system'] as const;
@@ -8,12 +10,15 @@ export const ACTORS = ['web', 'api', 'mcp', 'ai', 'import', 'system'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 export type Actor = (typeof ACTORS)[number];
+export type Repeat = (typeof REPEATS)[number];
 
 export type Project = {
   id: number;
   name: string;
   status: ProjectStatus;
   sortOrder: number;
+  /** YYYY-MM-DD: an event or deadline the project works towards, or null. */
+  targetDate: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -34,6 +39,14 @@ export type Task = {
   updatedAt: string;
   completedAt: string | null;
   lastReviewedAt: string | null;
+  /** Its place among the priorities, 1 first, or null. Clarity shows these first; Tasks keeps its order. */
+  priority: number | null;
+  /** YYYY-MM-DD: a deferred (snoozed) task reopens on this day. Null: deferred until you bring it back. */
+  deferUntil: string | null;
+  /** Who or what it's waiting on, or ''. */
+  waitingOn: string;
+  /** How often it repeats, or null. */
+  repeat: Repeat | null;
 };
 
 export type TaskWithSubtasks = Task & { subtasks: Task[] };
@@ -62,9 +75,12 @@ const projectName = z.string().trim().min(1, 'Name is required').max(100);
 const id = z.number().int().positive();
 const dueDate = z.iso.date();
 
+const waitingOn = z.string().trim().max(200);
+
 export const NewProjectInput = z.strictObject({
   name: projectName,
   status: z.enum(PROJECT_STATUSES).optional(),
+  targetDate: dueDate.nullable().optional(),
 });
 export type NewProjectInput = z.infer<typeof NewProjectInput>;
 
@@ -72,6 +88,7 @@ export const ProjectPatch = z.strictObject({
   name: projectName.optional(),
   status: z.enum(PROJECT_STATUSES).optional(),
   sortOrder: z.number().int().optional(),
+  targetDate: dueDate.nullable().optional(),
 });
 export type ProjectPatch = z.infer<typeof ProjectPatch>;
 
@@ -82,6 +99,11 @@ export const NewTaskInput = z.strictObject({
   parentId: id.nullable().optional(),
   status: z.enum(TASK_STATUSES).optional(),
   dueDate: dueDate.nullable().optional(),
+  deferUntil: dueDate.nullable().optional(),
+  waitingOn: waitingOn.optional(),
+  repeat: z.enum(REPEATS).nullable().optional(),
+  /** Where it goes in its list: the end (default) or the top. */
+  position: z.enum(['top', 'bottom']).optional(),
 });
 export type NewTaskInput = z.infer<typeof NewTaskInput>;
 
@@ -93,6 +115,13 @@ export const TaskPatch = z.strictObject({
   status: z.enum(TASK_STATUSES).optional(),
   dueDate: dueDate.nullable().optional(),
   sortOrder: z.number().int().optional(),
+  prioritised: z.boolean().optional(),
+  /** With status "deferred": the day it comes back. Cleared when it isn't deferred. */
+  deferUntil: dueDate.nullable().optional(),
+  waitingOn: waitingOn.optional(),
+  repeat: z.enum(REPEATS).nullable().optional(),
+  /** Move it to the top or end of its list (the new one, if it moves). */
+  position: z.enum(['top', 'bottom']).optional(),
 });
 export type TaskPatch = z.infer<typeof TaskPatch>;
 

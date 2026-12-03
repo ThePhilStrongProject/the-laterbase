@@ -11,7 +11,9 @@ list in Obsidian that kept going stale.
 |---|---|---|
 | Tasks come up away from the desk and never get written down | Phone quick-add box; tell Claude via MCP | Optional |
 | Done or dropped items pile up until the list stops feeling true | Tasks untouched for a while land in a "Still relevant?" queue: Done / Keep / Defer / Drop | No |
-| Forgetting to look at the list | Daily digest (web push or email) | No |
+| Forgetting to look at the list | Morning reminder (web push) | No |
+| Things blocked on a delivery or another person clog the list | Snooze until a day, with who it's waiting on | No |
+| Chores and renewals come round again | Repeating tasks | No |
 | Vague items ("Measure it...", "Probably get some compost") | AI suggests concrete next steps; you approve them | Yes |
 
 Guiding rule: **everything important works without AI.** AI makes capture and
@@ -34,11 +36,13 @@ directly in a chat, and its changes land in History to undo.)
   `POST /api/quick-add/confirm`, one undoable change; "Add as typed" uses the
   plain #tag rules. Without a key, Enter adds straight away as before. The
   separate "Add task" button, and the + on each list, open the full form.
-- **Tidy and Plan with Claude**: in a project's sheet, or a task's (for the
-  task and its steps). A new project can go straight into Plan ("Create and
-  plan"), so it starts with its tasks laid out. Tidy makes what's there clearer; Plan adds what's
-  missing, after an optional goal and up to three short questions (with likely
-  answers to tap; any can be skipped). Both can also rework existing tasks
+- **Plan**: one button in a project's sheet, or a task's (for the
+  task and its steps). A new project can go straight into it ("Create and
+  plan"), so it starts with its tasks laid out. With a goal, Claude plans what's
+  missing, after up to three short questions (with likely answers to tap; any
+  can be skipped), and gives tasks due dates where timing matters, working back
+  from the project's target date if it has one. With no goal it tidies what's
+  there instead (`/api/ai/tidy`). Both can also rework existing tasks
   where it clearly helps: rename or describe, merge duplicates, split a task
   that's really several, move a task under another or lift a step out, and
   remove tasks that are obsolete or already done (each removal with a reason).
@@ -57,14 +61,20 @@ directly in a chat, and its changes land in History to undo.)
   Inbox by destination; change any task's place or title, rename a new
   project, or keep anything it would remove. "Apply" is one undoable change,
   new projects included (`POST /api/ai/sort`, then `/api/ai/sort/apply`).
-- **Prioritise the week**: say what needs achieving over the next week or so
+- **Prioritise**: say what needs achieving over the next week or so
   (optional, remembered on the device) and Claude picks the tasks that matter
-  most from every active list, in order, each with a short reason. Reorder or
-  leave any out; "Put these first" moves them to the top of their lists, and
-  their projects up unless you untick it, as one undoable change
-  (`POST /api/ai/prioritise`, then `/api/ai/prioritise/apply`). Order is the
-  only priority the app keeps: no priority field.
-- **Change it**: under every suggestion (Tidy, Plan, Sort, Prioritise), tell
+  most from every active list, in order, each with a short reason. Claude sees
+  what's already marked a priority and keeps it unless it no longer fits; the
+  review shows any it left out, each with "Keep". Reorder or leave any out;
+  "Make these the priorities" sets them as the priorities in that order, as
+  one undoable change; lists keep their order (`POST /api/ai/prioritise`, then
+  `/api/ai/prioritise/apply`).
+- **Priorities**: any task (or step) can be marked "Prioritise this" from its
+  sheet, by hand or by Claude over MCP. Priorities are ranked (`priority`, 1
+  first; a new one goes last), shown first in Clarity and with a badge in
+  Tasks, and never change a list's order. Done or dropped tasks stop being
+  priorities.
+- **Change it**: under every suggestion (Plan, Sort, Prioritise), tell
   Claude what to change ("fewer steps", "leave the garden ones alone"). It
   revises the suggestion as it stands, your own edits included; "Back"
   restores the one before (`POST /api/ai/revise` for Tidy and Plan; Sort and
@@ -115,24 +125,36 @@ labels. The three fonts are bundled in `public/fonts` (Latin only, SIL Open
 Font License), so the app makes no outside requests and works offline. Light
 and dark follow the device.
 
-Phones get one column with a top bar (History and Settings as icons when it's
-narrow), and tasks open in a bottom sheet. From
-1100px wide there's a sidebar (views, every list with its open count, the
-"show done" toggle), project cards sit side by side, and a task opens in a
-panel beside the board so the board stays usable.
+Phones get one column with a top bar (Search, History and Settings as icons
+when it's narrow), and tasks open in a bottom sheet. From 1100px wide there's
+a sidebar (Prioritise; Tasks, Clarity and Search; every list with its
+open count; the "show done" toggle; History, Settings and sign-out at the
+bottom), project cards sit side by side, and a task opens in a panel beside
+the board so the board stays usable. New tasks come from the add-task bar (or
+its "Add task" button for the full form) and the + on each list.
 
 **Clarity** is a calmer view of the same lists: only what needs you over the
-next week, which is the top three open tasks of each active project (the order
-Prioritise sets) plus anything due within seven days; the Inbox shows only
-what's due, with a nudge for the rest to sort. Below that, the next couple of
+next week. A Priorities card comes first (from any project, deferred ones
+included, labelled with where each is from). Then, for each active project,
+the next open task plus anything due within seven days: a task, a step
+(shown under its task) or a deferred task, since a date beats "not now". The
+Inbox shows only what's due, with a nudge for the rest to sort. Below that, the next couple of
 tasks fade out under frosted glass with "N more in …", which opens the list in
 Tasks, so there's clearly more without it being daunting.
 
 ## Data model
 
-- **Project** — name, status `active | deferred | archived`, sort order.
+- **Project** — name, status `active | deferred | archived`, sort order,
+  optional target date (an event or deadline).
 - **Task** — title, notes, status `open | done | deferred | dropped`, optional
-  due date, sort order. Belongs to a project, or to the **Inbox** when it has
+  due date, sort order, optional priority rank, who it's waiting on, an
+  optional repeat (`daily | weekly | fortnightly | monthly | quarterly |
+  yearly`), and for a deferred task an optional snooze date (`deferUntil`).
+  "Snooze" is the app's word for deferring: with a date, the scheduler reopens
+  it on that day (as `system`); without one it waits until you wake it.
+  Completing a repeating task adds the next one in the same batch, due one
+  interval after the last due date (or today) and after today, with its steps.
+- **Push subscription** — browsers that get the morning reminder. Belongs to a project, or to the **Inbox** when it has
   none. One level of sub-tasks (`parentId`); a sub-task always shares its
   parent's project.
 - **Event** — the change log. Every create/update/delete stores before/after
@@ -142,6 +164,11 @@ Tasks, so there's clearly more without it being daunting.
 Completing or dropping a parent task also closes its open sub-tasks, in the
 same batch, so a single undo restores them all.
 
+**Scheduler** — once a minute: wake snoozed tasks whose day has come, then,
+once a day at the chosen time, send the morning reminder by web push (VAPID
+keys made on first use and kept out of backups). "Today" is in the time zone
+the browser reported when reminders were turned on; until then, the server's.
+
 ## Stack
 
 - Node.js 26, running TypeScript directly (type stripping), no build step.
@@ -149,6 +176,7 @@ same batch, so a single undo restores them all.
 - Hono for HTTP, Zod for validation.
 - `node:test` for tests.
 - `@modelcontextprotocol/sdk` (MCP), `@anthropic-ai/sdk` (AI module, optional at runtime).
+- `web-push` for the morning reminder.
 
 ## Security
 
@@ -177,7 +205,7 @@ same batch, so a single undo restores them all.
 1. ~~Data model, REST API, import of the Obsidian list~~ done
 2. ~~Web app (PWA) and login~~ done
 3. ~~MCP endpoint with OAuth~~ done
-4. Review queue, nightly sweep, daily digest, AI module
+4. ~~Morning reminder, snooze, repeats, AI module~~ done; review queue in the web app still to do
 5. ~~Docker image + Caddy config for the VPS~~ done (see DEPLOY.md)
 6. Optional: Telegram bot, weekly review via a scheduled Claude Code task
 
@@ -185,6 +213,5 @@ same batch, so a single undo restores them all.
 
 - WhatsApp (Business API needs a separate number and approved templates;
   unofficial libraries risk a ban).
-- Multiple users, sharing, tags, priority fields, recurring tasks. (Each
-  list's order is the priority; Prioritise sets it.) Revisit only if
-  actually missed.
+- Multiple users, sharing, tags, recurring tasks. Revisit only if actually
+  missed.

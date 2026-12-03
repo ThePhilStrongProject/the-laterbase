@@ -115,6 +115,29 @@ const MIGRATIONS: string[] = [
   INSERT INTO settings (key, value)
     SELECT 'setup_complete', '1' WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'password');
   `,
+  `
+  -- A task's place among the priorities (1 first); null when it isn't one. Clarity shows these first.
+  ALTER TABLE tasks ADD COLUMN priority INTEGER;
+  `,
+  `
+  -- Snooze: a deferred task with a date comes back (reopens) on that day.
+  ALTER TABLE tasks ADD COLUMN defer_until TEXT;
+  -- Who or what the task is waiting on (shown as a badge), or ''.
+  ALTER TABLE tasks ADD COLUMN waiting_on TEXT NOT NULL DEFAULT '';
+  -- How often it repeats: completing it adds the next one. Null: it doesn't.
+  ALTER TABLE tasks ADD COLUMN repeat TEXT;
+  -- An event or deadline the whole project works towards.
+  ALTER TABLE projects ADD COLUMN target_date TEXT;
+
+  -- Browsers that get the morning reminder (web push).
+  CREATE TABLE push_subscriptions (
+    id          INTEGER PRIMARY KEY,
+    endpoint    TEXT NOT NULL UNIQUE,
+    p256dh      TEXT NOT NULL,
+    auth        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+  `,
 ];
 
 export function openDatabase(path: string): DatabaseSync {

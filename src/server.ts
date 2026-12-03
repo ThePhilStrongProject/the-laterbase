@@ -5,6 +5,7 @@ import { createApp } from './api.ts';
 import { AuthStore } from './auth.ts';
 import { openDatabase, snapshot } from './db.ts';
 import { OAuthStore } from './oauth.ts';
+import { Reminders, startScheduler } from './reminders.ts';
 import { TaskService } from './service.ts';
 import { SECRET_SETTINGS, SettingsStore, SetupGate } from './settings.ts';
 
@@ -16,8 +17,13 @@ const db = openDatabase(dbPath);
 const auth = new AuthStore(db);
 const settings = new SettingsStore(db);
 const setup = new SetupGate(auth);
+// "Today" (for snoozes, repeats and the morning reminder) is where the person is,
+// as their browser reported when they turned reminders on.
+const service = new TaskService(db, { timeZone: () => settings.timeZone });
+const reminders = new Reminders(db, service, settings);
 const app = createApp({
-  service: new TaskService(db),
+  service,
+  reminders,
   auth,
   oauth: new OAuthStore(db),
   settings,
@@ -32,6 +38,8 @@ const app = createApp({
   ai: claudeAi({ model: process.env.LATERBASE_AI_MODEL || undefined }),
   aiKey: process.env.ANTHROPIC_API_KEY || undefined,
 });
+
+const stopScheduler = startScheduler(reminders);
 
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   console.log(`laterbase listening on http://${info.address}:${info.port} (db: ${dbPath})`);
@@ -59,6 +67,7 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
+    stopScheduler();
     server.close();
     db.close();
     process.exit(0);

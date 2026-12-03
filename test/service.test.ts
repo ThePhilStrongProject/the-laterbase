@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { LaterbaseError } from '../src/model.ts';
+import { openDatabase } from '../src/db.ts';
+import { addRepeat, TaskService } from '../src/service.ts';
 import { makeService } from './helpers.ts';
 
 const rejects = (fn: () => unknown, status: number, message?: RegExp) =>
@@ -224,5 +226,151 @@ describe('undo', () => {
     );
     assert.equal(s.listTasks().length, 0);
     assert.equal(s.listEvents().length, 0);
+  });
+});
+
+describe('priorities', () => {
+  it('marks a task as a priority without moving it in its list', () => {
+    const s = makeService();
+    const a = s.createTask({ title: 'A' }, 'api');
+    const b = s.createTask({ title: 'B' }, 'api');
+    const marked = s.updateTask(b.id, { prioritised: true }, 'web');
+    assert.equal(marked.priority, 1);
+    assert.match(s.listEvents()[0]!.summary, /Prioritised "B"/);
+    assert.equal(s.updateTask(a.id, { prioritised: true }, 'web').priority, 2, 'new priorities go last');
+    assert.equal(marked.sortOrder, b.sortOrder);
+    assert.deepEqual(
+      s.listTasks().map((t) => t.title),
+      [a.title, b.title],
+    );
+    assert.equal(s.updateTask(b.id, { prioritised: false }, 'web').priority, null);
+  });
+
+  it('lets the priority go when the task is done, and undo brings it back', () => {
+    const s = makeService();
+    const t = s.createTask({ title: 'Ship it' }, 'api');
+    s.updateTask(t.id, { prioritised: true }, 'web');
+    const done = s.updateTask(t.id, { status: 'done' }, 'web');
+    assert.equal(done.priority, null);
+    s.undoBatch(s.listEvents()[0]!.batchId, 'web');
+    assert.equal(s.getTask(t.id)!.priority, 1);
+  });
+
+  it('sets the priorities in order, keeping those on steps and deferred tasks after them', () => {
+    const s = makeService();
+    const [a, b, c, d] = ['A', 'B', 'C', 'D'].map((title) => s.createTask({ title }, 'api'));
+    const step = s.createTask({ title: 'Step', parentId: a!.id }, 'api');
+    for (const t of [a!, step, d!]) s.updateTask(t.id, { prioritised: true }, 'web');
+    s.updateTask(d!.id, { status: 'deferred' }, 'web');
+    s.setPriorities([c!.id, b!.id], 'web');
+    const rank = (id: number) => s.getTask(id)!.priority;
+    assert.deepEqual([c, b, step, d, a].map((t) => rank(t!.id)), [1, 2, 3, 4, null]);
+    const batch = s.listEvents()[0]!.batchId;
+    assert.ok(s.listEvents().filter((e) => e.batchId === batch).length >= 4, 'one change');
+    s.undoBatch(batch, 'web');
+    assert.deepEqual([a, step, d, b, c].map((t) => rank(t!.id)), [1, 2, 3, null, null]);
+  });
+});
+
+describe('snooze, waiting and repeats', () => {
+  it('snoozes a task until a date, then wakes it up on the day', () => {
+    let now = Date.parse('2026-12-01T09:00:00Z');
+    const s = new TaskService(openDatabase(':memory:'), { now: () => new Date((now += 60_000)), timeZone: () => 'UTC' });
+    const t = s.createTask({ title: 'Chase the boards' }, 'web');
+    const snoozed = s.updateTask(t.id, { deferUntil: '2026-12-04', waitingOn: 'JLC' }, 'web');
+    assert.equal(snoozed.status, 'deferred', 'a date on its own snoozes it');
+    assert.match(s.listEvents()[0]!.summary, /Snoozed "Chase the boards" until 2026-12-04/);
+    assert.deepEqual(s.wakeSnoozed(), [], 'not yet');
+    now = Date.parse('2026-12-04T06:00:00Z');
+    const [woken] = s.wakeSnoozed();
+    assert.equal(woken!.status, 'open');
+    assert.equal(woken!.deferUntil, null);
+    assert.equal(woken!.waitingOn, 'JLC', 'still shows who it was waiting on');
+    assert.equal(s.listEvents()[0]!.actor, 'system');
+    assert.match(s.listEvents()[0]!.summary, /back from snooze/);
+  });
+
+  it('clears the snooze date when a task is reopened by hand', () => {
+    const s = makeService();
+    const t = s.createTask({ title: 'Later', deferUntil: '2027-01-01' }, 'web');
+    assert.equal(t.status, 'deferred');
+    assert.equal(s.updateTask(t.id, { status: 'open' }, 'web').deferUntil, null);
+  });
+
+  it('adds the next one when a repeating task is done, with its steps, in one change', () => {
+    const s = makeService(); // today is 2026-12-01
+    const home = s.createProject({ name: 'Home' }, 'web');
+    const bins = s.createTask({ title: 'Bins', projectId: home.id, dueDate: '2026-11-17', repeat: 'weekly' }, 'web');
+    s.createTask({ title: 'Recycling too', parentId: bins.id }, 'web');
+    s.updateTask(bins.id, { status: 'done' }, 'web');
+    const next = s.listTasks({ projectId: home.id, statuses: ['open'] });
+    assert.deepEqual(
+      next.map((t) => [t.title, t.dueDate, t.repeat, t.parentId === null]),
+      [
+        ['Bins', '2026-12-08', 'weekly', true],
+        ['Recycling too', null, null, false],
+      ],
+      'the next one is after today, on the same weekday',
+    );
+    s.undoBatch(s.listEvents()[0]!.batchId, 'web');
+    assert.deepEqual(s.listTasks({ projectId: home.id, statuses: ['open'] }).map((t) => t.title), ['Bins', 'Recycling too']);
+    assert.equal(s.listTasks({ projectId: home.id }).length, 2, 'one undo takes the next one away again');
+  });
+
+  it('repeats from today when there was no due date, and refuses repeats on sub-tasks', () => {
+    const s = makeService();
+    const t = s.createTask({ title: 'Back up the laptop', repeat: 'monthly' }, 'web');
+    s.updateTask(t.id, { status: 'done' }, 'web');
+    assert.equal(s.listTasks({ statuses: ['open'] })[0]!.dueDate, '2027-01-01');
+    const parent = s.createTask({ title: 'Parent' }, 'web');
+    rejects(() => s.createTask({ title: 'Step', parentId: parent.id, repeat: 'daily' }, 'web'), 400);
+  });
+
+  it('works out repeat dates', () => {
+    assert.equal(addRepeat('2026-01-31', 'monthly', 1), '2026-02-28');
+    assert.equal(addRepeat('2026-01-31', 'monthly', 2), '2026-03-31');
+    assert.equal(addRepeat('2026-11-30', 'quarterly', 1), '2027-02-28');
+    assert.equal(addRepeat('2024-02-29', 'yearly', 1), '2025-02-28');
+    assert.equal(addRepeat('2026-12-29', 'fortnightly', 1), '2027-01-12');
+  });
+
+  it('searches notes and who a task is waiting on as well as titles', () => {
+    const s = makeService();
+    s.createTask({ title: 'Costumes', waitingOn: 'Sarah' }, 'web');
+    s.createTask({ title: 'BOM', notes: 'Datasheet: https://example.com/buck.pdf' }, 'web');
+    assert.deepEqual(s.listTasks({ q: 'sarah' }).map((t) => t.title), ['Costumes']);
+    assert.deepEqual(s.listTasks({ q: 'buck' }).map((t) => t.title), ['BOM']);
+  });
+
+  it('keeps a target date on a project', () => {
+    const s = makeService();
+    const p = s.createProject({ name: 'Showcase', targetDate: '2026-12-19' }, 'web');
+    assert.equal(p.targetDate, '2026-12-19');
+    s.updateProject(p.id, { targetDate: null }, 'web');
+    assert.equal(s.getProject(p.id)!.targetDate, null);
+    assert.match(s.listEvents()[0]!.summary, /Cleared Showcase's target date/);
+  });
+});
+
+describe('placing tasks in a list', () => {
+  it('adds a task at the top when asked, and moves one to the top or end', () => {
+    const s = makeService();
+    const p = s.createProject({ name: 'Meter' }, 'web');
+    const titles = () => s.listTasks({ projectId: p.id }).map((t) => t.title);
+    s.createTask({ title: 'B', projectId: p.id }, 'web');
+    s.createTask({ title: 'C', projectId: p.id }, 'web');
+    s.createTask({ title: 'A', projectId: p.id, position: 'top' }, 'web');
+    assert.deepEqual(titles(), ['A', 'B', 'C']);
+    const c = s.listTasks({ q: 'C' })[0]!;
+    s.updateTask(c.id, { position: 'top' }, 'web');
+    assert.deepEqual(titles(), ['C', 'A', 'B']);
+    const events = s.listEvents().length;
+    s.updateTask(c.id, { position: 'top' }, 'web');
+    assert.equal(s.listEvents().length, events, 'already at the top: nothing changes');
+    s.updateTask(c.id, { position: 'bottom' }, 'web');
+    assert.deepEqual(titles(), ['A', 'B', 'C']);
+    const inbox = s.createTask({ title: 'From the Inbox' }, 'web');
+    s.updateTask(inbox.id, { projectId: p.id, position: 'top' }, 'web');
+    assert.deepEqual(titles(), ['From the Inbox', 'A', 'B', 'C'], 'moving into a list can put it first');
   });
 });
