@@ -3812,6 +3812,11 @@ select.sort-to {
   outline: none;
 }
 
+/* The pill draws the focus ring; keep the global input ring off the inner field. */
+.search-box input:focus {
+  box-shadow: none;
+}
+
 .search-box input::placeholder {
   color: var(--on-bar-muted);
 }
